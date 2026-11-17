@@ -3,8 +3,15 @@
 # Set before the submodules are imported: they read it to tag their init frames.
 __version__ = "1.1.11"
 # Sent as "client" in each init frame (and as the TTS socket's User-Agent) so the
-# services can log which plugin version a customer runs.
-_CLIENT_ID = f"pipecat-shunyalabsai/{__version__}"
+# services can log which plugin version a customer runs, and on which pipecat: some
+# behaviour depends on the pipecat version (the short-sentence join needs 0.0.100+).
+try:
+    from importlib.metadata import version as _dist_version
+
+    _PIPECAT_VERSION = _dist_version("pipecat-ai")
+except Exception:  # noqa: BLE001 -- a tag must never stop the plugin importing
+    _PIPECAT_VERSION = "unknown"
+_CLIENT_ID = f"pipecat-shunyalabsai/{__version__} pipecat-ai/{_PIPECAT_VERSION}"
 
 from .stt import ShunyalabsSTTService  # noqa: E402
 from .tts import ShunyalabsTTSService  # noqa: E402

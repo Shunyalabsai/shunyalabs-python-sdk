@@ -17,6 +17,10 @@ import pipecat_shunyalabs.tts as tts_mod  # noqa: E402
 from pipecat_shunyalabs.stt import ShunyalabsSTTService  # noqa: E402
 from pipecat_shunyalabs.tts import ShunyalabsTTSService  # noqa: E402
 from shunyalabs.asr._models import StreamingConfig  # noqa: E402
+from importlib.metadata import version  # noqa: E402
+
+CLIENT = (f"pipecat-shunyalabsai/{pipecat_shunyalabs.__version__} "
+          f"pipecat-ai/{version('pipecat-ai')}")
 
 
 class _ReadyTransport:
@@ -64,7 +68,7 @@ def test_enablex_tts_arguments():
     init = _init_frame(language="hinglish", base_url="https://ttsv2.shunyalabs.ai/v1",
                        voice="Meera", model="zero-indic")
     assert init == {"voice": "Meera", "language": "hinglish", "model": "zero-indic",
-                    "client": f"pipecat-shunyalabsai/{pipecat_shunyalabs.__version__}"}
+                    "client": CLIENT}
 
 
 def test_enablex_stt_codeswitch_string_reaches_the_gateway_as_true():
@@ -74,11 +78,11 @@ def test_enablex_stt_codeswitch_string_reaches_the_gateway_as_true():
     assert StreamingConfig(codeswitch="false").to_ws_payload().get("codeswitch") is False
 
 
-CLIENT = f"pipecat-shunyalabsai/{pipecat_shunyalabs.__version__}"
 
 
 def test_the_client_tag_follows_the_package_version():
     assert pipecat_shunyalabs.__version__ in CLIENT
+    assert "pipecat-ai/" in CLIENT and len(CLIENT) <= 80, "both services keep 80 characters"
     assert pipecat_shunyalabs._CLIENT_ID == CLIENT
 
 

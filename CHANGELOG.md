@@ -20,6 +20,12 @@ Pipecat plugin only, TTS.
 - New option `join_short_sentences` (default `True`); `False` keeps the 1.1.10 behaviour. Works with
   pipecat 0.0.100 and later; with older pipecat, or with token aggregation, sentences are spoken as before.
 
+### Changed
+
+- The `client` tag in the STT and TTS init frames (and the TTS socket's User-Agent) now also names the
+  pipecat version, e.g. `pipecat-shunyalabsai/1.1.11 pipecat-ai/1.16.0`, so the services can tell which
+  pipecat a session runs on.
+
 ### Measured
 
 Real pipecat 1.16 pipeline from a laptop against the live service, 1.1.10 and 1.1.11 side by side:
