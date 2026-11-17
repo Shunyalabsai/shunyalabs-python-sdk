@@ -2,6 +2,37 @@
 
 All notable changes to the Shunyalabs Python SDK and plugins are documented here.
 
+## [pipecat-shunyalabsai 1.1.11] - 2026-11-17
+
+Pipecat plugin only, TTS.
+
+### Fixed
+
+- **A one or two word sentence could come out as a laugh or a garbled sound.** pipecat hands the service
+  one sentence at a time, so "Hello!" or "Sure!" at the start of a reply was synthesised on its own. The
+  model pads the length of anything under about 2 s and sometimes fills the padding with a laugh or noise;
+  a customer heard a laugh before "యువర్ వెల్కమ్!". Measured on the service, 16 renders each: alone, "Sure!"
+  came out clipped ("Shor") 7 times and Telugu "అవును" and "యువర్ వెల్కమ్" turned into noise; joined to the
+  next sentence there was no laugh or noise in 64 renders, and "Sure, let me check that for you." was right
+  16 times out of 16. A sentence of up to three words (and 20 characters) is now spoken together with the
+  next sentence of the reply. A short sentence that ends the reply, or a reply that is only a short
+  sentence, is still spoken on its own.
+- New option `join_short_sentences` (default `True`); `False` keeps the 1.1.10 behaviour. Works with
+  pipecat 0.0.100 and later; with older pipecat, or with token aggregation, sentences are spoken as before.
+
+### Measured
+
+Real pipecat 1.16 pipeline from a laptop against the live service, 1.1.10 and 1.1.11 side by side:
+
+- Six real customer replies, five of them opening with "Hello!": "Hello!" now goes out with the sentence
+  after it. The five replies are 0.1 to 2.5 s shorter in total (no padded one-word pieces), nothing is
+  dropped (speech recognition of both versions scores the same). First audio 0.22-0.25 s before, 0.26-0.37 s now.
+- Five Telugu and English replies streamed token by token: short opening sentences joined. First audio
+  0.30-0.41 s before, 0.48-0.85 s now: a short opening sentence waits until the sentence after it arrives.
+- An interruption while a short sentence was waiting: it is dropped and the next reply plays normally.
+- Token aggregation is unchanged. Unit tests: 196 passed on pipecat 1.16; on pipecat 0.0.100 the new tests
+  pass and the other results match 1.1.10.
+
 ## [pipecat-shunyalabsai 1.1.10] - 2026-11-14
 
 Pipecat plugin only. Found by a real pipecat 1.16 pipeline test from a laptop against the live services

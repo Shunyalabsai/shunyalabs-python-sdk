@@ -60,6 +60,17 @@ try:
 except ImportError:
     _TTSSettings = None
 
+# pipecat 0.0.100 and later: a sentence aggregator yields Aggregation objects from an async
+# generator. The kind of aggregation is TextType from 1.x, AggregationType before that.
+try:
+    from pipecat.utils.text.base_text_aggregator import Aggregation as _Aggregation
+    try:
+        from pipecat.utils.text.base_text_aggregator import TextType as _TextType
+    except ImportError:
+        from pipecat.utils.text.base_text_aggregator import AggregationType as _TextType
+except ImportError:
+    _Aggregation = _TextType = None
+
 from shunyalabs._core._auth import TokenAuth, resolve_endpoint
 from shunyalabs._core._exceptions import SynthesisError
 from shunyalabs._core._models import WsConnectionConfig
@@ -111,6 +122,84 @@ _CANCEL_ACK_TIMEOUT_S = 1.0
 _SUPPORTS_CONTEXT = (
     "context_id" in inspect.signature(TTSStartedFrame.__init__).parameters
 )
+
+# A sentence this short (at most _SHORT_WORDS words and _SHORT_CHARS characters) is
+# spoken together with the next sentence of the reply instead of on its own. The TTS
+# model pads the length of anything under about 2 s and sometimes fills the padding
+# with a laugh or garbled sound, so a one or two word sentence such as "Sure!" or
+# "యువర్ వెల్కమ్!" can come out wrong when it is synthesised alone (measured on the
+# service 2026-11-17: Telugu "అవును" alone was bad in 3-5 of 16 renders whatever the
+# length budget or punctuation; joined to the next sentence it is a normal-length
+# piece). A short sentence that ends the reply is still spoken, at the end.
+_SHORT_WORDS = 3
+_SHORT_CHARS = 20
+
+
+def _is_short(text: str) -> bool:
+    text = (text or "").strip()
+    return bool(text) and len(text.split()) <= _SHORT_WORDS and len(text) <= _SHORT_CHARS
+
+
+class _JoinShortSentences:
+    """Pipecat's sentence aggregator, except that a very short sentence waits for the next one.
+
+    Wraps the aggregator pipecat built (pipecat calls aggregate, flush,
+    handle_interruption, reset, language and set_language on it); anything else
+    is passed straight through. Only plain sentences are joined: any other kind of
+    aggregation (a tag or pattern) releases a held sentence first, in order.
+    """
+
+    def __init__(self, inner):
+        self._inner = inner
+        self._held = ""
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    @property
+    def text(self):
+        inner = self._inner.text
+        if not self._held:
+            return inner
+        rest = (getattr(inner, "text", "") or "").strip()
+        return _Aggregation(text=f"{self._held} {rest}".strip(), type=_TextType.SENTENCE)
+
+    async def aggregate(self, text: str):
+        async for agg in self._inner.aggregate(text):
+            if agg.type != _TextType.SENTENCE:
+                if self._held:
+                    held, self._held = self._held, ""
+                    yield _Aggregation(text=held, type=_TextType.SENTENCE)
+                yield agg
+                continue
+            if not self._held:
+                if _is_short(agg.text):
+                    self._held = agg.text.strip()
+                    continue
+                yield agg
+                continue
+            joined = f"{self._held} {agg.text.strip()}"
+            self._held = ""
+            if _is_short(joined):
+                self._held = joined
+                continue
+            yield _Aggregation(text=joined, type=_TextType.SENTENCE)
+
+    async def flush(self):
+        rest = await self._inner.flush()
+        held, self._held = self._held, ""
+        if not held:
+            return rest
+        rest_text = (getattr(rest, "text", "") or "").strip() if rest is not None else ""
+        return _Aggregation(text=f"{held} {rest_text}".strip(), type=_TextType.SENTENCE)
+
+    async def handle_interruption(self):
+        self._held = ""
+        await self._inner.handle_interruption()
+
+    async def reset(self):
+        self._held = ""
+        await self._inner.reset()
 
 
 class ShunyalabsTTSService(TTSService):
@@ -171,6 +260,14 @@ class ShunyalabsTTSService(TTSService):
             is ready when this one ends. It must cover the next sentence's
             first audio plus the network round trip; 0 turns it off (each
             sentence then waits for the previous one to finish playing).
+        join_short_sentences: Speak a sentence of one to three words ("Sure!",
+            "You're welcome!") together with the next sentence of the reply
+            instead of on its own (default True). Synthesised alone, such a
+            sentence sometimes comes out as a laugh or garbled sound. The cost is
+            that a short opening sentence starts playing once the sentence after
+            it has arrived. A short sentence that ends the reply is still spoken.
+            Needs pipecat 0.0.100 or later; with older pipecat, or with token
+            aggregation, sentences are spoken as before.
         **kwargs: Forwarded to ``TTSService.__init__``. ``base_url`` is not a
             parameter of this service: it is ignored with a warning, and the
             endpoint comes from ``url`` (see above).
@@ -196,6 +293,7 @@ class ShunyalabsTTSService(TTSService):
         min_buffer_frames: int = MIN_BUFFER_FRAMES,
         frame_ms: int = FRAME_MS,
         lookahead_ms: int = LOOKAHEAD_MS,
+        join_short_sentences: bool = True,
         **kwargs,
     ) -> None:
         # `base_url` (the batch REST base, e.g. "https://ttsv2.shunyalabs.ai/v1") is
@@ -233,6 +331,8 @@ class ShunyalabsTTSService(TTSService):
         self._min_buffer_frames = int(min_buffer_frames)
         self._frame_ms = int(frame_ms)
         self._lookahead_ms = max(0, int(lookahead_ms))
+        self._join_short = bool(join_short_sentences)
+        self._install_short_sentence_join()
 
         # ASR/TTS v2 services accept only a minted short-lived JWT, never the raw
         # key. TokenAuth mints and refreshes it transparently.
@@ -249,6 +349,29 @@ class ShunyalabsTTSService(TTSService):
         self._pace_buffer: bytearray = bytearray()
         self._pace_next_time: Optional[float] = None
         self._pace_started: bool = False
+
+    def _install_short_sentence_join(self) -> None:
+        """Wrap pipecat's sentence aggregator so a very short sentence waits for the next one."""
+        agg = getattr(self, "_text_aggregator", None)
+        if not getattr(self, "_join_short", False) or agg is None or isinstance(agg, _JoinShortSentences):
+            return
+        if _Aggregation is None or not inspect.isasyncgenfunction(getattr(type(agg), "aggregate", None)):
+            return  # older pipecat aggregates differently: sentences are spoken as before
+        mode = getattr(agg, "aggregation_type", None)            # pipecat 1.x
+        if mode is None:                                         # 0.0.100-0.0.10x
+            if getattr(self, "_aggregate_sentences", True) is False:
+                return
+        elif mode != _TextType.SENTENCE:
+            return  # token aggregation: nothing is cut into sentences here
+        self._text_aggregator = _JoinShortSentences(agg)
+
+    async def setup(self, setup):
+        # pipecat may swap in its own aggregator here (expressive conversation). Hand it the
+        # aggregator it built, then wrap whatever it ends up with.
+        if isinstance(getattr(self, "_text_aggregator", None), _JoinShortSentences):
+            self._text_aggregator = self._text_aggregator._inner
+        await super().setup(setup)
+        self._install_short_sentence_join()
 
     def _frame_bytes(self) -> int:
         return int(self.sample_rate * (self._frame_ms / 1000) * BYTES_PER_SAMPLE * CHANNELS)
