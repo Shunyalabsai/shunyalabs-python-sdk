@@ -45,6 +45,7 @@ from loguru import logger
 from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
+    ErrorFrame,
     Frame,
     InterruptionFrame,
     StartFrame,
@@ -340,6 +341,9 @@ class ShunyalabsTTSService(TTSService):
         self._transport: Optional[WsTransport] = None
         self._transport_lock = asyncio.Lock()
         self._session_ready = False   # init frame sent + "ready" received for the current transport
+        # Set once the pipeline has ended (EndFrame handled, CancelFrame, or teardown): from then
+        # on no socket is opened, so nothing can outlive the call. Cleared by the next StartFrame.
+        self._ended = False
 
         # Pacing state persists across run_tts so a sentence that arrives while the
         # previous one is still playing continues it without a gap. `_pace_next_time`
@@ -401,6 +405,12 @@ class ShunyalabsTTSService(TTSService):
     async def _ensure_transport(self) -> WsTransport:
         if self._transport is not None and not self._transport._closed and self._session_ready:
             return self._transport
+        if self._ended:
+            raise SynthesisError("the pipeline has ended; not opening a new session")
+        if self._transport is not None:
+            # A socket whose handshake never finished. It used to be replaced without being
+            # closed, which left it open on the server.
+            await self._close_transport()
 
         t0 = time.monotonic()
         self._transport = await self._open_transport()
@@ -417,12 +427,16 @@ class ShunyalabsTTSService(TTSService):
             init["quality"] = self._quality
         if self._clause_first is not None:
             init["clause_first"] = self._clause_first
-        await self._transport.send_message(init)
-        ready = await asyncio.wait_for(self._transport.receive_message(), timeout=15.0)
-        if not isinstance(ready, dict) or ready.get("type") != "ready":
-            if isinstance(ready, dict) and ready.get("type") == "error":
-                raise SynthesisError(ready.get("error"))
-            raise SynthesisError(f"expected 'ready', got {ready}")
+        try:
+            await self._transport.send_message(init)
+            ready = await asyncio.wait_for(self._transport.receive_message(), timeout=15.0)
+            if not isinstance(ready, dict) or ready.get("type") != "ready":
+                if isinstance(ready, dict) and ready.get("type") == "error":
+                    raise SynthesisError(ready.get("error"))
+                raise SynthesisError(f"expected 'ready', got {ready}")
+        except BaseException:
+            await self._close_transport()
+            raise
         rate = ready.get("sample_rate")
         if rate:
             self._sample_rate = rate
@@ -460,19 +474,60 @@ class ShunyalabsTTSService(TTSService):
         return TTSAudioRawFrame(**kwargs)
 
     async def start(self, frame: StartFrame):
+        self._ended = False
         await super().start(frame)
         try:
             await self._ensure_transport()
         except Exception:
             pass
 
-    async def stop(self, frame: EndFrame):
-        await self._close_transport()
-        await super().stop(frame)
+    # The socket is closed on every way a call can end, and only then; within a call it stays
+    # open. 1.1.10 closed it in stop(), but pipecat (1.x) calls stop() BEFORE it speaks the text
+    # still in its sentence aggregator for that EndFrame, so that text opened a second socket
+    # that nothing closed. It is now closed once the EndFrame has been fully handled, and again
+    # on CancelFrame and at teardown (cleanup), which pipecat runs even when a CancelFrame never
+    # reached this service.
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        try:
+            await super().process_frame(frame, direction)
+        finally:
+            if isinstance(frame, EndFrame):
+                await self._end_session()
 
     async def cancel(self, frame: CancelFrame):
-        await self._close_transport()
+        await self._end_session()
         await super().cancel(frame)
+
+    async def cleanup(self):
+        try:
+            await super().cleanup()
+        finally:
+            await self._end_session()
+
+    async def _end_session(self) -> None:
+        self._ended = True
+        await self._close_transport()
+
+    async def _resync_after_error(self, transport: WsTransport) -> None:
+        """Leave the socket with nothing of a failed utterance still to come.
+
+        A rejected sentence gets an ``error`` and no ``done``; other failures send an ``error``
+        and then the ``done``. Either way ``cancel`` and its ``cancelled`` acknowledgement
+        (as on barge-in) leave the session clean for the next sentence. If the acknowledgement
+        does not come in time the socket is dropped, and the next sentence reconnects.
+        """
+        try:
+            await transport.send_message({"type": "cancel"})
+            deadline = time.monotonic() + _CANCEL_ACK_TIMEOUT_S
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
+                msg = await asyncio.wait_for(transport.receive_message(), timeout=remaining)
+                if isinstance(msg, dict) and msg.get("type") == "cancelled":
+                    return
+        except Exception:  # noqa: BLE001 - any doubt about socket state -> rebuild
+            await self._close_transport()
 
     async def _handle_interruption(self, frame: InterruptionFrame, direction: FrameDirection):
         """Barge-in: discard the interrupted synthesis but keep the session.
@@ -599,147 +654,187 @@ class ShunyalabsTTSService(TTSService):
             else TTSStartedFrame()
         )
 
+        # Nothing here raises to pipecat. pipecat speaks a sentence from inside its loop over the
+        # characters of the LLM token that completed it, and an exception out of run_tts ends that
+        # loop: the rest of the token was lost, so the NEXT sentence lost its first letters ("Is
+        # this a good time" was sent as "Igood time" after a rejected sentence, live on 3 Dec). A
+        # failure now ends this utterance only: a non-fatal ErrorFrame says so and the turn goes on.
+        failure: Optional[str] = None
         async with self._transport_lock:
-            # Speak this text now: append it, then flush. `flush` speaks the buffer and returns a
-            # `done`, leaving the session open for the next turn. Style tags ride inline in the text.
-            # A persistent socket can be closed server-side (idle/token expiry); the client-side
-            # `_closed` flag would not reflect that, so the first send is the earliest place we learn
-            # the session is dead — rebuild once and retry so a dropped session is recovered
-            # transparently rather than surfacing as a hard error mid-conversation.
-            async def _send_turn():
-                t = await self._ensure_transport()
-                await t.send_message({"type": "text", "text": self._format_text(text)})
-                await t.send_message({"type": "flush"})
-                return t
-
+            epoch: Optional[int] = None
             try:
-                transport = await _send_turn()
-            except Exception:  # noqa: BLE001
-                await self._close_transport()
-                transport = await _send_turn()
+                # Speak this text now: append it, then flush. `flush` speaks the buffer and returns
+                # a `done`, leaving the session open for the next turn. Style tags ride inline in
+                # the text. A persistent socket can be closed server-side (idle/token expiry); the
+                # client-side `_closed` flag would not reflect that, so the first send is the
+                # earliest place we learn the session is dead — rebuild once and retry so a dropped
+                # session is recovered transparently rather than surfacing mid-conversation.
+                async def _send_turn():
+                    t = await self._ensure_transport()
+                    await t.send_message({"type": "text", "text": self._format_text(text)})
+                    await t.send_message({"type": "flush"})
+                    return t
 
-            # A barge-in bumps the epoch (see discard_current_turn): from then on nothing more of
-            # this utterance is spoken.
-            epoch = self._pace_epoch
-            lookahead_s = self._lookahead_ms / 1000
-            frame_s = self._frame_ms / 1000
-            completed = False
-
-            def _take(msg) -> bool:
-                """Buffer audio / note the end of the utterance. True once `done` has arrived."""
-                if isinstance(msg, (bytes, bytearray)):
-                    self._pace_buffer.extend(msg)
-                    return False
-                if not isinstance(msg, dict):
-                    return False
-                kind = msg.get("type")
-                if kind == "speaking":
-                    reported_rate = msg.get("sample_rate")
-                    if reported_rate and reported_rate != self.sample_rate:
-                        self._sample_rate = reported_rate
-                elif kind == "done":
-                    return True
-                elif kind == "error":
-                    raise SynthesisError(msg.get("error"))
-                return False
-
-            while self._pace_epoch == epoch:
-                frame_bytes = self._frame_bytes()
-                buf = self._pace_buffer
-                now = time.monotonic()
-                if self._pace_started and self._pace_next_time is None:
-                    self._pace_next_time = now
-
-                # Start once the pre-buffer is in. This runs at the start of a session, after a
-                # barge-in, and whenever playback has run dry (below), so a turn that starts from
-                # silence always has the pre-buffer's margin against a late second chunk. An
-                # utterance shorter than the pre-buffer starts once it is complete.
-                if not self._pace_started and (
-                    len(buf) >= frame_bytes * self._min_buffer_frames or (completed and buf)
-                ):
-                    self._pace_started = True
-                    self._pace_next_time = now
-
-                if self._pace_started and buf and (completed or len(buf) >= frame_bytes):
-                    # When this utterance's audio would finish playing if paced out from here.
-                    end_time = self._pace_next_time + len(buf) / (frame_bytes / frame_s)
-                    if completed and (now >= end_time - lookahead_s or len(buf) < frame_bytes):
-                        # The whole utterance is in and its end is within the lookahead (or only
-                        # a part-frame is left): release the rest now and return, so pipecat
-                        # hands over the next sentence and
-                        # the service synthesises it while this one is still playing. The pacing
-                        # clock moves to the end of this audio, and the next utterance continues
-                        # from there without a gap. Downstream holds at most `lookahead_ms`.
-                        while buf and self._pace_epoch == epoch:
-                            chunk = bytes(buf[:frame_bytes])
-                            del buf[:frame_bytes]
-                            yield self._build_audio_frame(chunk, context_id)
-                        if self._pace_epoch == epoch:
-                            self._pace_next_time = end_time
-                        break
-
-                    if len(buf) >= frame_bytes:
-                        due = self._pace_next_time
-                        if completed:
-                            due = min(due, end_time - lookahead_s)
-                        if due > now:
-                            # Not due yet. Keep reading meanwhile, so `done` is seen as soon
-                            # as it arrives rather than after this audio has been paced out.
-                            # Waits are at most one frame, so a barge-in is noticed as fast
-                            # as before (the next sentence can be up to the lookahead away).
-                            wait = min(due - now, frame_s)
-                            if completed:
-                                await asyncio.sleep(wait)
-                            else:
-                                try:
-                                    msg = await asyncio.wait_for(
-                                        transport.receive_message(), timeout=wait
-                                    )
-                                except asyncio.TimeoutError:
-                                    pass
-                                else:
-                                    completed = _take(msg)
-                            continue
-                        # Due. Only when a whole frame late does the clock restart from now rather than
-                        # bursting: resetting on any lateness added each sleep's ~1 ms overshoot to every
-                        # frame, so audio went out every ~41 ms instead of 40 (measured from a laptop).
-                        if self._pace_next_time < now - frame_s:
-                            self._pace_next_time = now
-                        chunk = bytes(buf[:frame_bytes])
-                        del buf[:frame_bytes]
-                        yield self._build_audio_frame(chunk, context_id)
-                        # The yield hands control to pipecat; a barge-in there resets the clock.
-                        if self._pace_next_time is not None:
-                            self._pace_next_time += frame_s
-                        continue
-
-                if completed:
-                    # Nothing buffered and nothing more coming.
-                    break
-
-                # Need more audio. (websockets' recv is safe to cancel: a timed-out wait
-                # loses no message.)
-                had_frame = len(buf) >= frame_bytes
                 try:
-                    msg = await asyncio.wait_for(transport.receive_message(), timeout=frame_s)
-                except asyncio.TimeoutError:
-                    continue
-                if self._pace_epoch != epoch:
-                    break
-                completed = _take(msg)
-                # Ran dry: everything already released has finished playing and there was no
-                # whole frame left to send. Pay the pre-buffer again before resuming, instead
-                # of restarting on a single 200 ms chunk that a lost packet can outrun.
-                if (
-                    isinstance(msg, (bytes, bytearray))
-                    and self._pace_started
-                    and not had_frame
-                    and (self._pace_next_time is None or time.monotonic() > self._pace_next_time)
-                ):
-                    self._pace_started = False
+                    transport = await _send_turn()
+                except Exception:  # noqa: BLE001
+                    await self._close_transport()
+                    transport = await _send_turn()
+
+                # A barge-in bumps the epoch (see discard_current_turn): from then on nothing more
+                # of this utterance is spoken.
+                epoch = self._pace_epoch
+                async for frame in self._receive_utterance(transport, epoch, context_id):
+                    if isinstance(frame, str):
+                        failure = frame       # the service's error for this utterance
+                    else:
+                        yield frame
+                if failure is not None and self._pace_epoch == epoch:
+                    await self._resync_after_error(transport)
+            except Exception as exc:  # noqa: BLE001 - see above: never raise to pipecat
+                # A barge-in or the end of the call closes the socket under us: not a failure.
+                if not self._ended and (epoch is None or self._pace_epoch == epoch):
+                    failure = f"{type(exc).__name__}: {exc}"
+                await self._close_transport()
+
+        if failure is not None:
+            logger.warning(f"{self}: sentence not spoken ({failure}): [{text[:200]}]")
+            yield ErrorFrame(error=f"Shunyalabs TTS did not speak a sentence: {failure}")
 
         yield (
             TTSStoppedFrame(context_id=context_id)
             if _SUPPORTS_CONTEXT
             else TTSStoppedFrame()
         )
+
+    async def _receive_utterance(
+        self, transport: WsTransport, epoch: int, context_id: Optional[str]
+    ) -> AsyncGenerator:
+        """Pace out one utterance's audio until its ``done`` (or an ``error``) has arrived.
+
+        Yields audio frames, and the service's error text (a ``str``) if it sends one: a sentence
+        the service rejects gets an ``error`` and never a ``done``, so the error ends the
+        utterance. Audio that arrived before it is still played.
+        """
+        lookahead_s = self._lookahead_ms / 1000
+        frame_s = self._frame_ms / 1000
+        completed = False
+        error: Optional[str] = None
+
+        def _take(msg) -> bool:
+            """Buffer audio / note the end of the utterance. True once `done` or `error` has arrived."""
+            nonlocal error
+            if isinstance(msg, (bytes, bytearray)):
+                self._pace_buffer.extend(msg)
+                return False
+            if not isinstance(msg, dict):
+                return False
+            kind = msg.get("type")
+            if kind == "speaking":
+                reported_rate = msg.get("sample_rate")
+                if reported_rate and reported_rate != self.sample_rate:
+                    self._sample_rate = reported_rate
+            elif kind == "done":
+                return True
+            elif kind == "error":
+                error = str(msg.get("code") or "error") + ": " + str(msg.get("error") or "")
+                return True
+            return False
+
+        while self._pace_epoch == epoch:
+            frame_bytes = self._frame_bytes()
+            buf = self._pace_buffer
+            now = time.monotonic()
+            if self._pace_started and self._pace_next_time is None:
+                self._pace_next_time = now
+
+            # Start once the pre-buffer is in. This runs at the start of a session, after a
+            # barge-in, and whenever playback has run dry (below), so a turn that starts from
+            # silence always has the pre-buffer's margin against a late second chunk. An
+            # utterance shorter than the pre-buffer starts once it is complete.
+            if not self._pace_started and (
+                len(buf) >= frame_bytes * self._min_buffer_frames or (completed and buf)
+            ):
+                self._pace_started = True
+                self._pace_next_time = now
+
+            if self._pace_started and buf and (completed or len(buf) >= frame_bytes):
+                # When this utterance's audio would finish playing if paced out from here.
+                end_time = self._pace_next_time + len(buf) / (frame_bytes / frame_s)
+                if completed and (now >= end_time - lookahead_s or len(buf) < frame_bytes):
+                    # The whole utterance is in and its end is within the lookahead (or only
+                    # a part-frame is left): release the rest now and return, so pipecat
+                    # hands over the next sentence and
+                    # the service synthesises it while this one is still playing. The pacing
+                    # clock moves to the end of this audio, and the next utterance continues
+                    # from there without a gap. Downstream holds at most `lookahead_ms`.
+                    while buf and self._pace_epoch == epoch:
+                        chunk = bytes(buf[:frame_bytes])
+                        del buf[:frame_bytes]
+                        yield self._build_audio_frame(chunk, context_id)
+                    if self._pace_epoch == epoch:
+                        self._pace_next_time = end_time
+                    break
+
+                if len(buf) >= frame_bytes:
+                    due = self._pace_next_time
+                    if completed:
+                        due = min(due, end_time - lookahead_s)
+                    if due > now:
+                        # Not due yet. Keep reading meanwhile, so `done` is seen as soon
+                        # as it arrives rather than after this audio has been paced out.
+                        # Waits are at most one frame, so a barge-in is noticed as fast
+                        # as before (the next sentence can be up to the lookahead away).
+                        wait = min(due - now, frame_s)
+                        if completed:
+                            await asyncio.sleep(wait)
+                        else:
+                            try:
+                                msg = await asyncio.wait_for(
+                                    transport.receive_message(), timeout=wait
+                                )
+                            except asyncio.TimeoutError:
+                                pass
+                            else:
+                                completed = _take(msg)
+                        continue
+                    # Due. Only when a whole frame late does the clock restart from now rather than
+                    # bursting: resetting on any lateness added each sleep's ~1 ms overshoot to every
+                    # frame, so audio went out every ~41 ms instead of 40 (measured from a laptop).
+                    if self._pace_next_time < now - frame_s:
+                        self._pace_next_time = now
+                    chunk = bytes(buf[:frame_bytes])
+                    del buf[:frame_bytes]
+                    yield self._build_audio_frame(chunk, context_id)
+                    # The yield hands control to pipecat; a barge-in there resets the clock.
+                    if self._pace_next_time is not None:
+                        self._pace_next_time += frame_s
+                    continue
+
+            if completed:
+                # Nothing buffered and nothing more coming.
+                break
+
+            # Need more audio. (websockets' recv is safe to cancel: a timed-out wait
+            # loses no message.)
+            had_frame = len(buf) >= frame_bytes
+            try:
+                msg = await asyncio.wait_for(transport.receive_message(), timeout=frame_s)
+            except asyncio.TimeoutError:
+                continue
+            if self._pace_epoch != epoch:
+                break
+            completed = _take(msg)
+            # Ran dry: everything already released has finished playing and there was no
+            # whole frame left to send. Pay the pre-buffer again before resuming, instead
+            # of restarting on a single 200 ms chunk that a lost packet can outrun.
+            if (
+                isinstance(msg, (bytes, bytearray))
+                and self._pace_started
+                and not had_frame
+                and (self._pace_next_time is None or time.monotonic() > self._pace_next_time)
+            ):
+                self._pace_started = False
+
+        if error is not None:
+            yield error

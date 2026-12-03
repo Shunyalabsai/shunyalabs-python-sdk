@@ -358,6 +358,9 @@ class ShunyalabsSTTService(STTService):
         self._sample_rate = sample_rate
         self._auth = TokenAuth(self._api_key)
         self._conn: Optional[ASRStreamingConnection] = None
+        # Set when the call has ended (EndFrame, CancelFrame or teardown): audio that still
+        # arrives must not open a new connection. Cleared by the next StartFrame.
+        self._ended = False
         self._audio_buffer = bytearray()
         self._min_send_bytes = min_send_bytes
         self._endpoint_silence_ms = endpoint_silence_ms
@@ -427,23 +430,34 @@ class ShunyalabsSTTService(STTService):
     # ------------------------------------------------------------------
 
     async def start(self, frame: StartFrame) -> None:
+        self._ended = False
         await super().start(frame)
         if self._turn_analyzer is not None:
             self._turn_analyzer.set_sample_rate(self.sample_rate)
         await self._connect()
 
     async def stop(self, frame: EndFrame) -> None:
+        self._ended = True
         await self._disconnect()
         await super().stop(frame)
 
     async def cancel(self, frame: CancelFrame) -> None:
+        self._ended = True
         await self._disconnect()
         await super().cancel(frame)
 
     async def cleanup(self) -> None:
-        await super().cleanup()
-        if self._turn_analyzer is not None:
-            await self._turn_analyzer.cleanup()
+        # Teardown also closes the connection: pipecat runs cleanup even when no EndFrame or
+        # CancelFrame reached this service (a cancel that timed out upstream, say), and the socket
+        # must not outlive the call.
+        self._ended = True
+        try:
+            await super().cleanup()
+            if self._turn_analyzer is not None:
+                await self._turn_analyzer.cleanup()
+        finally:
+            if self._conn is not None or self._dispatch_task is not None:
+                await self._disconnect()
 
     def _open_turn(self) -> bool:
         """Claim the turn. True only for the caller that actually opened it."""
@@ -911,6 +925,9 @@ class ShunyalabsSTTService(STTService):
         # Proactively re-open a dropped socket before buffering more audio,
         # so a mid-call disconnect (e.g. a transient network blip) recovers
         # transparently instead of silently dropping the rest of the utterance.
+        if self._ended:
+            yield  # the call has ended: no new connection for audio still arriving
+            return
         if not self._conn or self._conn.is_closed:
             async with self._reconnect_lock:
                 if not self._conn or self._conn.is_closed:
