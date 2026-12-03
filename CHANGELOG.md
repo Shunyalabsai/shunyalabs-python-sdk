@@ -2,12 +2,29 @@
 
 All notable changes to the Shunyalabs Python SDK and plugins are documented here.
 
-## [pipecat-shunyalabsai 1.1.11] - 2026-11-17
+## [pipecat-shunyalabsai 1.1.11] - 2026-12-03
 
-Pipecat plugin only, TTS.
+Pipecat plugin only.
 
 ### Fixed
 
+- **A sentence the TTS service refused cut the start off the next sentence.** On an `error` event
+  `run_tts` raised `SynthesisError`. pipecat speaks a sentence from inside its loop over the LLM token that
+  completed it, so the raise also dropped the rest of that token and the next sentence lost its first
+  letters: "Is this a good time" went out as "Igood time" (a customer call, 3 Dec, pipecat 1.16, SSML the
+  service could not parse). A refused sentence now ends only its own utterance: a warning and a non-fatal
+  `ErrorFrame` name it, and the next sentence is spoken whole on the same socket. A refused sentence gets no
+  `done`, so none is awaited: a `cancel` puts the socket back in step, and if the service does not confirm
+  within 1 s the socket is dropped and the next sentence opens a new one. A socket that fails mid-sentence
+  is handled the same way.
+- **The TTS socket could stay open for 30 minutes after a call.** 1.1.10 closed it in `stop()`, which
+  pipecat runs before it speaks the text still waiting at `EndFrame`, so that text opened a new socket that
+  nothing closed. A teardown that reached the service without a `CancelFrame` (a cancel held up by a slower
+  processor ahead of it) never closed it either. The service closed such sockets at its 30 minute idle
+  timeout (two customer calls on 3 Dec, 31 minutes each, while their STT sessions closed with the call).
+  The socket now closes once the `EndFrame` has been handled, on `CancelFrame` and in `cleanup()`, and no
+  socket opens after that. Within a call the one socket is kept as before. The STT connection also closes
+  in `cleanup()` and does not reconnect for audio that arrives after the end; STT is otherwise unchanged.
 - **A one or two word sentence could come out as a laugh or a garbled sound.** pipecat hands the service
   one sentence at a time, so "Hello!" or "Sure!" at the start of a reply was synthesised on its own. The
   model pads the length of anything under about 2 s and sometimes fills the padding with a laugh or noise;
@@ -16,7 +33,9 @@ Pipecat plugin only, TTS.
   next sentence there was no laugh or noise in 64 renders, and "Sure, let me check that for you." was right
   16 times out of 16. A sentence of up to three words (and 20 characters) is now spoken together with the
   next sentence of the reply. A short sentence that ends the reply, or a reply that is only a short
-  sentence, is still spoken on its own.
+  sentence, is still spoken on its own. Text with markup (SSML) is never part of a join: an LLM's SSML
+  often reaches the service in pieces that do not parse on their own ("<speak> Great!"), and a sentence
+  joined to a piece the service refuses would go unspoken with it.
 - New option `join_short_sentences` (default `True`); `False` keeps the 1.1.10 behaviour. Works with
   pipecat 0.0.100 and later; with older pipecat, or with token aggregation, sentences are spoken as before.
 
@@ -28,7 +47,39 @@ Pipecat plugin only, TTS.
 
 ### Measured
 
-Real pipecat 1.16 pipeline from a laptop against the live service, 1.1.10 and 1.1.11 side by side:
+Real pipecat 1.16 pipeline next to a copy of the TTS service: scripted LLM streaming tokens, the STT fed
+recorded Hinglish turns in real time, a fake speaker. 1.1.10 and 1.1.11 the same day, one run at a time.
+
+- A customer's real replies of 3 Dec (48 sentences, 5 refused by the service as it was before its SSML
+  fix): 1.1.10 lost 80 characters from the start of the sentences after the refused ones, and three replies
+  never finished (no end of reply within 90 s). 1.1.11 lost nothing, no reply stalled, one socket for the
+  whole call.
+- Refused sentences in the middle of replies: 1.1.10 sent "Igood time" and "I you were looking" (9
+  characters lost); 1.1.11 none. Three refused sentences in a row, then normal ones: 1.1.10 lost 25
+  characters, 1.1.11 none, and every sentence after them was spoken.
+- End of call, from the service's session records. `EndFrame` while text was still waiting: 1.1.10 closed
+  its socket, then opened a new one for that text and left it open; 1.1.11 closed its one socket 5.7 s
+  later, when the pipeline finished. A processor ahead of the TTS that holds the `CancelFrame` past
+  pipecat's 20 s cancel timeout: 1.1.10 left the TTS socket open while the STT closed, the pattern seen on
+  the customer's calls; 1.1.11 closed both at 20.0 s, when the pipeline ended. A plain `EndFrame`, a
+  `CancelFrame` and a cancelled runner: both versions closed at once.
+- A TTS service worker restarted in the middle of a call: 1.1.11 opened a new socket and the call went on,
+  nothing lost.
+- Eight short replies: 14 clips became 8, one to three word clips 9 became 3, 4 s less audio (the padding
+  of one-word clips). First audio median 0.18 s before, 0.31 s now (a short opening sentence waits for the
+  sentence after it). A short sentence before a refused SSML piece: joined, it went unspoken too; with the
+  markup rule it is spoken.
+- Barge-in: no audio of the interrupted reply after the interruption, in either version.
+- A call of 11.5 minutes with 6 minutes of speech (60 replies): one socket for the whole call in both
+  versions, closed when the call ended, nothing lost; 129 clips became 102.
+- Against the live TTS service, after its SSML fix: the sentence after a refused one went out from 1.1.10
+  as "S" and "D" ("Shall we talk about the budget?", "Does that work for you?"), from 1.1.11 whole.
+  `EndFrame` with text still waiting: 1.1.10 left a second socket open, 1.1.11 closed its one socket when
+  the pipeline finished. The customer's replies of 3 Dec (no longer refused), plain `EndFrame`,
+  `CancelFrame` and barge-in: the same in both versions, and every session closed as the call ended.
+- The STT and TTS services accept and log the new client tag. Plugin unit tests: 78 passed on pipecat 1.16.
+
+Earlier, 17 Nov, short sentence join only:
 
 - Six real customer replies, five of them opening with "Hello!": "Hello!" now goes out with the sentence
   after it. The five replies are 0.1 to 2.5 s shorter in total (no padded one-word pieces), nothing is
