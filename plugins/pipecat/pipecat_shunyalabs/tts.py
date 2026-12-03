@@ -141,13 +141,21 @@ def _is_short(text: str) -> bool:
     return bool(text) and len(text.split()) <= _SHORT_WORDS and len(text) <= _SHORT_CHARS
 
 
+def _has_markup(text: str) -> bool:
+    # SSML from an LLM is often cut into pieces that do not parse on their own ("<speak> Great!").
+    # The service can refuse such a piece, and a plain sentence joined to it would go unspoken too,
+    # so text with markup is never part of a join.
+    return "<" in (text or "")
+
+
 class _JoinShortSentences:
     """Pipecat's sentence aggregator, except that a very short sentence waits for the next one.
 
     Wraps the aggregator pipecat built (pipecat calls aggregate, flush,
     handle_interruption, reset, language and set_language on it); anything else
     is passed straight through. Only plain sentences are joined: any other kind of
-    aggregation (a tag or pattern) releases a held sentence first, in order.
+    aggregation (a tag or pattern), or text with markup, releases a held sentence
+    first, in order.
     """
 
     def __init__(self, inner):
@@ -167,10 +175,10 @@ class _JoinShortSentences:
 
     async def aggregate(self, text: str):
         async for agg in self._inner.aggregate(text):
-            if agg.type != _TextType.SENTENCE:
-                if self._held:
-                    held, self._held = self._held, ""
-                    yield _Aggregation(text=held, type=_TextType.SENTENCE)
+            if self._held and (agg.type != _TextType.SENTENCE or _has_markup(agg.text)):
+                held, self._held = self._held, ""
+                yield _Aggregation(text=held, type=_TextType.SENTENCE)
+            if agg.type != _TextType.SENTENCE or _has_markup(agg.text):
                 yield agg
                 continue
             if not self._held:
@@ -185,6 +193,11 @@ class _JoinShortSentences:
                 self._held = joined
                 continue
             yield _Aggregation(text=joined, type=_TextType.SENTENCE)
+        buffered = self._inner.text
+        if self._held and _has_markup(str(getattr(buffered, "text", buffered) or "")):
+            # Markup has started in the next sentence: speak the held one now, on its own.
+            held, self._held = self._held, ""
+            yield _Aggregation(text=held, type=_TextType.SENTENCE)
 
     async def flush(self):
         rest = await self._inner.flush()

@@ -106,3 +106,15 @@ def test_token_aggregation_is_left_alone():
         pytest.skip("pipecat without TextAggregationMode")
     svc = _svc(text_aggregation_mode=TextAggregationMode.TOKEN)
     assert not isinstance(svc._text_aggregator, tts_mod._JoinShortSentences)
+
+
+def test_text_with_markup_is_never_joined():
+    # EnableX, 3 Dec 2026: "<speak> Great!" was refused by the service, and joined to it the
+    # sentence after it went unspoken too. A piece with markup is spoken on its own.
+    said = _speak(_svc(), "<speak> Great! I see you were looking at Nexa Greens in Hinjewadi. ")
+    assert said == ["<speak> Great!", "I see you were looking at Nexa Greens in Hinjewadi."]
+    tokens = ["Got", " it", ",", " a", " <emphasis", ' level="moderate">', "3 BHK", "</emphasis>", "."]
+    said = _speak(_svc(), "Great!", " Got it, investment.", " Sure.", ' <emphasis level="moderate">Hi</emphasis> there.')
+    assert said == ["Great! Got it, investment.", "Sure.", '<emphasis level="moderate">Hi</emphasis> there.']
+    said = _speak(_svc(), "Okay.", *tokens)
+    assert said == ["Okay.", 'Got it, a <emphasis level="moderate">3 BHK</emphasis>.']
