@@ -29,7 +29,7 @@ if sys.platform == 'win32':
 async def test_basic_transcription():
     """Test basic transcription with an audio file using API Gateway format."""
     # Hardcoded API key
-    api_key = "z8ylFvD7spI8X4Sx"
+    api_key = os.environ.get("SHUNYALABS_API_KEY", "")
 
     print("Testing shunyalabs.rt SDK with API Gateway format...")
     print(f"API Key: {api_key[:10]}...{api_key[-4:] if len(api_key) > 14 else '*'}")

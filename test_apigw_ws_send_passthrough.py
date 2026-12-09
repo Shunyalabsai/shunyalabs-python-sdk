@@ -15,6 +15,7 @@ import argparse
 import base64
 import json
 import logging
+import os
 import pathlib
 import time
 import wave
@@ -277,7 +278,7 @@ def main():
     ap.add_argument("--no-deltas", action="store_true", help="Disable delta mode")
     ap.add_argument("--no-vad", action="store_true", help="Disable Voice Activity Detection (VAD)")
     ap.add_argument("--log-file", default="direct_ws_test.log", help="Log file path")
-    ap.add_argument("--api-key", default="z8ylFvD7spI8X4Sx", help="API key for authentication; sent in INIT config")
+    ap.add_argument("--api-key", default=os.environ.get("SHUNYALABS_API_KEY", ""), help="API key for authentication; sent in INIT config")
     args = ap.parse_args()
 
     configure_logging(args.log_file, level=logging.INFO)
