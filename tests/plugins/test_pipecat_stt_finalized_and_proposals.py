@@ -35,7 +35,10 @@ from pipecat.frames.frames import (  # noqa: E402
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
 )
+from pipecat.pipeline.pipeline import Pipeline  # noqa: E402
 from pipecat.pipeline.task import PipelineParams  # noqa: E402
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor  # noqa: E402
+from pipecat.services.stt_service import STTService  # noqa: E402
 from pipecat.tests.utils import SleepFrame, run_test  # noqa: E402
 from shunyalabs.asr._models import StreamingMessageType as MT  # noqa: E402
 
@@ -48,6 +51,31 @@ except ImportError:  # pragma: no cover - older pipecat
     ProposedUserStartedSpeakingFrame = ProposedUserStoppedSpeakingFrame = None
 
 FRAME = b"\x01\x00" * 1600            # 100 ms at 16 kHz: one send to the gateway
+
+
+class _Recorder(FrameProcessor):
+    """Passes every frame on and keeps the downstream ones.
+
+    pipecat before 1.0 (0.0.98) has a ``run_test`` that returns the frames it received only when
+    ``expected_down_frames`` is given, and then asserts their exact types. A recorder behind the service
+    collects them the same way on every version.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.down = []
+
+    async def process_frame(self, frame, direction):
+        await super().process_frame(frame, direction)
+        if direction == FrameDirection.DOWNSTREAM:
+            self.down.append(frame)
+        await self.push_frame(frame, direction)
+
+
+async def _run_and_collect(svc, frames, **kw):
+    rec = _Recorder()
+    await run_test(Pipeline([svc, rec]), frames_to_send=frames, **kw)
+    return rec.down
 
 
 def partial(text):
@@ -136,8 +164,10 @@ async def _frames(monkeypatch, script, **kw):
     svc = ShunyalabsSTTService(api_key="test-key", language="hinglish", codeswitch=True, **kw)
     svc._auth = _Auth()
     audio = [InputAudioRawFrame(audio=FRAME, sample_rate=16000, num_channels=1) for _ in range(2)]
-    down, _ = await run_test(svc, frames_to_send=[*audio, SleepFrame(sleep=0.3)],
-                             pipeline_params=PipelineParams(audio_in_sample_rate=16000))
+    # The leading wait: older pipecat's run_test (0.0.98) does not wait for StartFrame to pass before
+    # sending, and processors drop frames that arrive before it. Newer pipecat waits itself.
+    down = await _run_and_collect(svc, [SleepFrame(sleep=0.2), *audio, SleepFrame(sleep=0.3)],
+                                  pipeline_params=PipelineParams(audio_in_sample_rate=16000))
     keep = (TranscriptionFrame, InterimTranscriptionFrame, UserStartedSpeakingFrame, UserStoppedSpeakingFrame)
     if ProposedUserStartedSpeakingFrame is not None:
         keep += (ProposedUserStartedSpeakingFrame, ProposedUserStoppedSpeakingFrame)
@@ -145,21 +175,27 @@ async def _frames(monkeypatch, script, **kw):
 
 
 def _finals(frames):
-    return [(f.text, f.finalized) for f in frames if type(f) is TranscriptionFrame]
+    return [(f.text, getattr(f, "finalized", None)) for f in frames if type(f) is TranscriptionFrame]
+
+
+def _exp(pairs):
+    """The expected (text, finalized) pairs. pipecat before 1.0 (0.0.98) has no ``finalized`` field, and
+    the plugin marks nothing there, so on it the texts are compared and the flag is None."""
+    return pairs if stt_mod._HAS_FINALIZED else [(text, None) for text, _ in pairs]
 
 
 class TestFinalized:
     @pytest.mark.asyncio
     async def test_a_final_that_ends_the_utterance_is_finalized(self, monkeypatch):
         out = await _frames(monkeypatch, [partial("I want"), final("I want to book."), UTT_END])
-        assert _finals(out) == [("I want to book.", True)]
+        assert _finals(out) == _exp([("I want to book.", True)])
 
     @pytest.mark.asyncio
     async def test_a_capped_final_at_the_end_of_speech_is_finalized_by_utterance_end(self, monkeypatch):
         # Measured live: the cap landed at the end of a 4.5 s clip; only utterance_end followed.
         out = await _frames(monkeypatch, [partial("mera order"), final("mera order deliver nahi hua", eou=False),
                                           UTT_END, UTT_END])
-        assert _finals(out) == [("mera order deliver nahi hua", True)]
+        assert _finals(out) == _exp([("mera order deliver nahi hua", True)])
 
     @pytest.mark.asyncio
     async def test_a_capped_final_mid_speech_is_joined_to_the_final_that_ends_it(self, monkeypatch):
@@ -167,18 +203,18 @@ class TestFinalized:
         # complete ended on the first piece and the second opened another turn (measured 12 Dec).
         out = await _frames(monkeypatch, [partial("mera order"), final("mera order abhi tak", eou=False),
                                           partial("deliver"), final("deliver nahi hua", eou=True), UTT_END])
-        assert _finals(out) == [("mera order abhi tak deliver nahi hua", True)]
+        assert _finals(out) == _exp([("mera order abhi tak deliver nahi hua", True)])
 
     @pytest.mark.asyncio
     async def test_several_capped_finals_ended_by_utterance_end_are_one_transcription(self, monkeypatch):
         out = await _frames(monkeypatch, [partial("one"), final("one two three", eou=False),
                                           partial("four"), final("four five six", eou=False), UTT_END])
-        assert _finals(out) == [("one two three four five six", True)]
+        assert _finals(out) == _exp([("one two three four five six", True)])
 
     @pytest.mark.asyncio
     async def test_utterances_are_not_joined_to_each_other(self, monkeypatch):
         out = await _frames(monkeypatch, [final("first answer"), UTT_END, final("second answer"), UTT_END])
-        assert _finals(out) == [("first answer", True), ("second answer", True)]
+        assert _finals(out) == _exp([("first answer", True), ("second answer", True)])
 
     @pytest.mark.asyncio
     async def test_silence_produces_nothing(self, monkeypatch):
@@ -192,9 +228,11 @@ class TestFinalized:
         # The refinement comes some hundreds of ms after its final (a second decode).
         out = await _frames(monkeypatch, [final("mera order"), UTT_END, 0.1, refined("मेरा order"),
                                           final("aur ek baat"), UTT_END])
-        assert _finals(out) == [("mera order", True), ("मेरा order", False), ("aur ek baat", False)]
+        assert _finals(out) == _exp([("mera order", True), ("मेरा order", False), ("aur ek baat", False)])
 
 
+@pytest.mark.skipif("ttfs_p99_latency" not in inspect.signature(STTService.__init__).parameters,
+                    reason="pipecat without ttfs_p99_latency (before 1.0)")
 class TestTtfsDefault:
     def test_default_path_tells_pipecat_the_real_latency(self):
         svc = ShunyalabsSTTService(api_key="test-key", language="en")
@@ -229,4 +267,4 @@ class TestTurnProposals:
         kinds = [type(f).__name__ for f in out]
         assert kinds == ["ProposedUserStartedSpeakingFrame", "InterimTranscriptionFrame",
                          "TranscriptionFrame", "ProposedUserStoppedSpeakingFrame"]
-        assert _finals(out) == [("mera order deliver nahi hua", True)]
+        assert _finals(out) == _exp([("mera order deliver nahi hua", True)])

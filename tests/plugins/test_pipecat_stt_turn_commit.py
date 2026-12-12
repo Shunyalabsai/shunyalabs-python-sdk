@@ -26,7 +26,9 @@ from pipecat.frames.frames import (  # noqa: E402
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
+from pipecat.pipeline.pipeline import Pipeline  # noqa: E402
 from pipecat.pipeline.task import PipelineParams  # noqa: E402
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor  # noqa: E402
 from pipecat.tests.utils import SleepFrame, run_test  # noqa: E402
 from shunyalabs.asr._models import StreamingMessageType as MT  # noqa: E402
 
@@ -34,6 +36,31 @@ import pipecat_shunyalabs.stt as stt_mod  # noqa: E402
 from pipecat_shunyalabs.stt import ShunyalabsSTTService  # noqa: E402
 
 FRAME = b"\x01\x00" * 320          # 20 ms at 16 kHz; under min_send_bytes, so it stays in the tail buffer
+
+
+class _Recorder(FrameProcessor):
+    """Passes every frame on and keeps the downstream ones.
+
+    pipecat before 1.0 (0.0.98) has a ``run_test`` that returns the frames it received only when
+    ``expected_down_frames`` is given, and then asserts their exact types. A recorder behind the service
+    collects them the same way on every version.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.down = []
+
+    async def process_frame(self, frame, direction):
+        await super().process_frame(frame, direction)
+        if direction == FrameDirection.DOWNSTREAM:
+            self.down.append(frame)
+        await self.push_frame(frame, direction)
+
+
+async def _run_and_collect(svc, frames, **kw):
+    rec = _Recorder()
+    await run_test(Pipeline([svc, rec]), frames_to_send=frames, **kw)
+    return rec.down
 
 
 class _FakeConn:
@@ -141,16 +168,32 @@ def _audio(n):
     return [InputAudioRawFrame(audio=FRAME, sample_rate=16000, num_channels=1) for _ in range(n)]
 
 
+def _vad_start():
+    try:
+        return VADUserStartedSpeakingFrame(start_secs=0.2)
+    except TypeError:  # pipecat before 1.0: the VAD frames carry no timings
+        return VADUserStartedSpeakingFrame()
+
+
+def _vad_stop():
+    try:
+        return VADUserStoppedSpeakingFrame(stop_secs=0.2)
+    except TypeError:
+        return VADUserStoppedSpeakingFrame()
+
+
 async def _run(svc, frames):
-    down, _ = await run_test(svc, frames_to_send=frames,
-                             pipeline_params=PipelineParams(audio_in_sample_rate=16000))
+    # Older pipecat's run_test (0.0.98) starts sending 10 ms after the runner starts, without waiting
+    # for StartFrame to pass, and processors drop what arrives before it. A short wait first; newer
+    # pipecat waits for the start itself, so there it changes nothing.
+    down = await _run_and_collect(svc, [SleepFrame(sleep=0.2), *frames],
+                                  pipeline_params=PipelineParams(audio_in_sample_rate=16000))
     return [f for f in down if isinstance(f, TranscriptionFrame)]
 
 
 def _turn(after_stop=0.2, silence_frames=2):
     # 3 frames of speech stay under min_send_bytes, so all of it is still in the tail at the stop.
-    return [VADUserStartedSpeakingFrame(start_secs=0.2), *_audio(3), VADUserStoppedSpeakingFrame(stop_secs=0.2),
-            *_audio(silence_frames), SleepFrame(sleep=after_stop)]
+    return [_vad_start(), *_audio(3), _vad_stop(), *_audio(silence_frames), SleepFrame(sleep=after_stop)]
 
 
 class TestOffByDefault:
@@ -178,7 +221,9 @@ class TestCommitOnTurnEnd:
         assert len(commits) == 1
         # The tail held below min_send_bytes goes before the commit, or the last words miss the segment.
         assert sum(n for kind, n in conn.sent[:commits[0]] if kind == "audio") >= 3 * len(FRAME)
-        assert [(f.text, f.finalized) for f in out] == [("book a ticket to Delhi", True)]
+        # pipecat before 1.0 has no `finalized` field; there the plugin marks nothing.
+        want = True if stt_mod._HAS_FINALIZED else None
+        assert [(f.text, getattr(f, "finalized", None)) for f in out] == [("book a ticket to Delhi", want)]
 
     @pytest.mark.asyncio
     async def test_incomplete_leaves_the_segment_to_the_gateway(self, monkeypatch):
@@ -190,15 +235,17 @@ class TestCommitOnTurnEnd:
         out = await _run(svc, _turn())
         assert turn.asked == 1
         assert ("commit", None) not in conn.sent
-        assert [(f.text, f.finalized) for f in out] == [("I want to", True)]
+        # pipecat before 1.0 has no `finalized` field; there the plugin marks nothing.
+        want = True if stt_mod._HAS_FINALIZED else None
+        assert [(f.text, getattr(f, "finalized", None)) for f in out] == [("I want to", want)]
 
     @pytest.mark.asyncio
     async def test_a_vad_start_withdraws_a_verdict_still_being_computed(self, monkeypatch):
         conn = _FakeConn()
         turn = _FakeTurn(EndOfTurnState.COMPLETE, think_s=0.2)
         svc = _service(monkeypatch, conn, commit_on_turn_end=True, turn_analyzer=turn)
-        frames = [VADUserStartedSpeakingFrame(start_secs=0.2), *_audio(3), VADUserStoppedSpeakingFrame(stop_secs=0.2),
-                  SleepFrame(sleep=0.05), VADUserStartedSpeakingFrame(start_secs=0.2), *_audio(2),
+        frames = [_vad_start(), *_audio(3), _vad_stop(),
+                  SleepFrame(sleep=0.05), _vad_start(), *_audio(2),
                   SleepFrame(sleep=0.3)]
         await _run(svc, frames)
         assert ("commit", None) not in conn.sent

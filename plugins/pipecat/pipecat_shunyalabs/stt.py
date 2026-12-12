@@ -929,7 +929,12 @@ class ShunyalabsSTTService(STTService):
         """
         if isinstance(frame, VADUserStartedSpeakingFrame):
             self._vad_speaking = True
-            self._turn_analyzer.update_vad_start_secs(frame.start_secs)
+            # Pipecat before 1.0 (e.g. 0.0.98) has neither the frame's start_secs nor the
+            # analyzer's update_vad_start_secs; reading them there raised AttributeError.
+            start_secs = getattr(frame, "start_secs", None)
+            update = getattr(self._turn_analyzer, "update_vad_start_secs", None)
+            if start_secs is not None and update is not None:
+                update(start_secs)
             await self._cancel_pending_commit()
             self._awaiting_commit_final = False
         elif isinstance(frame, VADUserStoppedSpeakingFrame):

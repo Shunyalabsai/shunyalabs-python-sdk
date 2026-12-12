@@ -2,6 +2,35 @@
 
 All notable changes to the Shunyalabs Python SDK and plugins are documented here.
 
+## [pipecat-shunyalabsai 1.1.13] - 2026-12-12
+
+Pipecat plugin only. Older pipecat support; no behaviour change on pipecat 1.x.
+
+### Fixed
+
+- **The plugin did not import on pipecat before 1.0 (seen on 0.0.98).** `import pipecat_shunyalabs` failed
+  with `No module named 'pipecat.turns'`, because the package imported `ShunyaUserTurnStrategies`, which needs
+  pipecat's user turn strategies. That helper now loads only where pipecat has them; elsewhere calling it
+  raises a clear `ImportError`, and the STT and TTS services work as before. Live check 12 Dec on pipecat
+  0.0.98 against asrv2prod and ttsv2: 8 of 8 sentences voiced, 3 of 3 utterances transcribed.
+- **`commit_on_turn_end=True` raised `AttributeError` on pipecat before 1.0** at the first VAD start: the VAD
+  frames there carry no `start_secs`. The timing hint is now passed only when pipecat has it.
+- The `pipecat-ai` lower bound was 0.0.30, never tested. It is now 0.0.90, the oldest version tested.
+
+### Tests
+
+- The plugin tests now pass on every pipecat tested: 0.0.90, 0.0.95, 0.0.98, 1.0.0, 1.8.1, 1.16.0, 1.17.0
+  and 1.18.0, 0 failures. The failures listed on 1.0.0 and 1.8.1 for 1.1.12 were in the tests, not the
+  plugin, and 1.1.12 passes the corrected tests there too:
+  - pipecat 1.0 to 1.8 split sentences with nltk's `punkt_tab`, which pipecat downloads when it is imported.
+    The test containers had no network, so the short-sentence tests failed. A client with network, or with
+    the data installed, is not affected.
+  - The `ShunyaUserTurnStrategies` tests drove pipecat's stop strategy without opening a turn, which pipecat
+    1.8 needs before its timer fires. A pipeline always has the turn open at that point.
+  - On pipecat 0.0.98, `run_test` returns frames only when their expected types are given, its
+    `TranscriptionFrame` has no `finalized`, its VAD frames no timings, and a markup test fed "Okay." and
+    "Got" with no space between them, which that pipecat reads as one sentence. A model streams " Got".
+
 ## [pipecat-shunyalabsai 1.1.12] - 2026-12-12
 
 Pipecat plugin only. STT turn-taking; TTS unchanged.

@@ -10,7 +10,12 @@ import asyncio
 import time
 
 import pytest
-from pipecat.frames.frames import TranscriptionFrame, UserStoppedSpeakingFrame
+
+# Pipecat before user turn strategies (0.0.98 and older) has no `pipecat.turns`, and
+# then there is no ShunyaUserTurnStrategies to test.
+pytest.importorskip("pipecat.turns", reason="this pipecat has no user turn strategies")
+
+from pipecat.frames.frames import TranscriptionFrame, UserStoppedSpeakingFrame  # noqa: E402
 from pipecat.turns.user_stop.external_user_turn_stop_strategy import (
     ExternalUserTurnStopStrategy,
 )
@@ -40,11 +45,16 @@ async def _drive(strategy, *, gap: float | None = None):
     fired: list[str] = []
     at: list[float] = []
 
-    async def capture():
+    async def capture(*_args, **_kwargs):      # pipecat 1.8 passes enable_user_speaking_frames
         fired.append(strategy._text)
         at.append(time.monotonic())
 
     strategy.trigger_user_turn_stopped = capture
+    opener = getattr(strategy, "handle_user_turn_started", None)
+    if opener is not None:
+        # pipecat 1.8: the poll fires only inside a turn, which the user aggregator opens when the
+        # turn starts. A pipeline always has one open here; this harness has no aggregator.
+        await opener()
     task = asyncio.create_task(strategy._task_handler())
     await asyncio.sleep(0.05)
 

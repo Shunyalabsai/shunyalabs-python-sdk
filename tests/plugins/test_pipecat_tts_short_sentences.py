@@ -113,7 +113,9 @@ def test_text_with_markup_is_never_joined():
     # sentence after it went unspoken too. A piece with markup is spoken on its own.
     said = _speak(_svc(), "<speak> Great! I see you were looking at Nexa Greens in Hinjewadi. ")
     assert said == ["<speak> Great!", "I see you were looking at Nexa Greens in Hinjewadi."]
-    tokens = ["Got", " it", ",", " a", " <emphasis", ' level="moderate">', "3 BHK", "</emphasis>", "."]
+    # " Got" with its leading space, as a model streams it. Without the space, pipecat before 1.0 does
+    # not see "Okay.Got" as two sentences at all, so the test would check pipecat, not this plugin.
+    tokens = [" Got", " it", ",", " a", " <emphasis", ' level="moderate">', "3 BHK", "</emphasis>", "."]
     said = _speak(_svc(), "Great!", " Got it, investment.", " Sure.", ' <emphasis level="moderate">Hi</emphasis> there.')
     assert said == ["Great! Got it, investment.", "Sure.", '<emphasis level="moderate">Hi</emphasis> there.']
     said = _speak(_svc(), "Okay.", *tokens)
