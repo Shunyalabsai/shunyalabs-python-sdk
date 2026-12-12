@@ -162,10 +162,23 @@ class TestFinalized:
         assert _finals(out) == [("mera order deliver nahi hua", True)]
 
     @pytest.mark.asyncio
-    async def test_a_capped_final_mid_speech_goes_first_unmarked(self, monkeypatch):
+    async def test_a_capped_final_mid_speech_is_joined_to_the_final_that_ends_it(self, monkeypatch):
+        # One transcription for the whole utterance: delivered as two, a turn pipecat had already judged
+        # complete ended on the first piece and the second opened another turn (measured 12 Dec).
         out = await _frames(monkeypatch, [partial("mera order"), final("mera order abhi tak", eou=False),
                                           partial("deliver"), final("deliver nahi hua", eou=True), UTT_END])
-        assert _finals(out) == [("mera order abhi tak", False), ("deliver nahi hua", True)]
+        assert _finals(out) == [("mera order abhi tak deliver nahi hua", True)]
+
+    @pytest.mark.asyncio
+    async def test_several_capped_finals_ended_by_utterance_end_are_one_transcription(self, monkeypatch):
+        out = await _frames(monkeypatch, [partial("one"), final("one two three", eou=False),
+                                          partial("four"), final("four five six", eou=False), UTT_END])
+        assert _finals(out) == [("one two three four five six", True)]
+
+    @pytest.mark.asyncio
+    async def test_utterances_are_not_joined_to_each_other(self, monkeypatch):
+        out = await _frames(monkeypatch, [final("first answer"), UTT_END, final("second answer"), UTT_END])
+        assert _finals(out) == [("first answer", True), ("second answer", True)]
 
     @pytest.mark.asyncio
     async def test_silence_produces_nothing(self, monkeypatch):

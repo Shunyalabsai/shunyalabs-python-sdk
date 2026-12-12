@@ -2,6 +2,39 @@
 
 All notable changes to the Shunyalabs Python SDK and plugins are documented here.
 
+## [pipecat-shunyalabsai 1.1.12] - 2026-12-12
+
+Pipecat plugin only. STT turn-taking; TTS unchanged.
+
+### Fixed
+
+- **A bot moving to this service from another STT provider could wait 3 s before answering, on about 1 turn
+  in 4.** Since pipecat 1.16 an STT service can recommend the user turn strategies, and the user aggregator
+  applies them when the bot passes none. Sarvam, Deepgram Flux, AssemblyAI, Speechmatics, Soniox, Gladia and
+  OpenAI do; this service did not, so such a bot fell back to pipecat's defaults: Smart Turn v3 with a 3 s
+  silence fallback. Whenever the model called a finished sentence unfinished, the turn waited those 3 s
+  although the final transcript was already in. The service now recommends pipecat's own default with a
+  1.5 s fallback (`smart_turn_stop_secs`, default 1.5; `None` recommends nothing). Start strategies and
+  barge-in are pipecat's defaults, unchanged. A bot that passes its own `user_turn_strategies` keeps them.
+  Measured 12 Dec against asrv2prod with a bot built as EnableX builds theirs (pipecat 1.16, Silero VAD on
+  the user aggregator, no turn strategies, language auto), English, Hindi and Hinglish, clean and phone
+  audio, 81 sessions (243 turns) per version: turns waiting 2.5 s or more 59 -> 0; slowest tenth of LLM
+  turns English 3.44 -> 1.91 s and Hinglish 3.46 -> 1.96 s, Hindi unchanged at 1.45 s; transcripts,
+  barge-in and the turns that reach the LLM whole unchanged (0 broken, 2 fixed). With the recommendation
+  off (`smart_turn_stop_secs=None`) 1.1.12 behaved as 1.1.11 on every turn.
+- **A long sentence could reach the LLM as two turns.** The gateway cuts a segment at its length cap
+  (about 5 s); the plugin held the cut piece and then pushed it and the closing final as two
+  transcriptions. A turn pipecat had already judged complete ended on the first piece, and the second
+  opened another turn, so the bot answered half a sentence and then the rest (1 of 216 turns with a 1.5 s
+  Smart Turn fallback, 12 Dec; possible with the 3 s default when the final comes later still). The pieces
+  of an utterance now go out joined as ONE transcription, marked finalized.
+- With `emit_turn_frames=True` the service now also recommends `ExternalUserTurnStrategies`, the only
+  strategies that consume its turn proposals, so that option no longer needs them passed by hand on
+  pipecat 1.16+.
+- Checked on pipecat 1.18.0, 1.17.0, 1.16.0 and 1.8.1 (recommendation applied) and 1.0.0 (no turn
+  recommendations there, so nothing is recommended and behaviour is as in 1.1.11). The plugin tests pass and
+  fail exactly as with 1.1.11 on every one of them.
+
 ## [pipecat-shunyalabsai 1.1.11] - 2026-12-03
 
 Pipecat plugin only.

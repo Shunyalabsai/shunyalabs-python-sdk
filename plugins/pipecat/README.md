@@ -105,6 +105,11 @@ Real-time streaming speech-to-text over WebSocket. Maintains a persistent connec
 | `language`    | `str` | `"auto"`                     | Language code (e.g. `"en"`, `"hi"`) or `"auto"` for auto-detection. |
 | `url`         | `str` | `wss://asrv2prod.shunyalabs.ai/v1/realtime` | WebSocket endpoint URL.                              |
 | `sample_rate` | `int` | `16000`                      | Expected audio sample rate in Hz. Must match transport input.       |
+| `smart_turn_stop_secs` | `float` | `1.5` | Pipecat 1.16+: the silence after which a turn ends when the turn model thinks the caller is not finished (Pipecat's own default is 3 s). `None` leaves Pipecat's defaults. See "Turn-taking" below. |
+
+### Turn-taking (Pipecat 1.16+)
+
+Like other speech-to-text services in Pipecat, this service tells Pipecat how to decide that the caller has finished speaking, so your bot needs no turn-taking code of its own. It uses Pipecat's own default (the Smart Turn model after your VAD) with one change: when the model thinks a finished sentence is not finished, the turn ends after 1.5 s of silence instead of Pipecat's 3 s. If your bot passes its own `user_turn_strategies`, those are used instead and nothing changes for you.
 
 ### How It Works
 

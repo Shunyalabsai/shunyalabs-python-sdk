@@ -73,6 +73,27 @@ except ImportError:
 # `finalized` ("nothing more is coming"). Older pipecat has no such field.
 _HAS_FINALIZED = "finalized" in getattr(TranscriptionFrame, "__dataclass_fields__", {})
 
+# Turn recommendation (pipecat 1.16+): an STT service may recommend the user turn strategies on the
+# metadata frame it broadcasts at start, and the user aggregator applies them unless the bot passed its
+# own `user_turn_strategies`. Sarvam, Deepgram Flux, AssemblyAI, Speechmatics, Soniox, Gladia and OpenAI
+# all do; a service that recommends nothing leaves pipecat's defaults. Older pipecat has no such field.
+try:
+    from pipecat.frames.frames import ServiceMetadataFrame as _ServiceMetadataFrame
+    _CAN_RECOMMEND_TURNS = (hasattr(STTService, "service_metadata_frame")
+                            and "user_turn_strategies" in getattr(_ServiceMetadataFrame, "__dataclass_fields__", {}))
+except ImportError:
+    _CAN_RECOMMEND_TURNS = False
+
+# Smart Turn's fallback silence when this service recommends the turn strategies. pipecat's default
+# turn stop is Smart Turn v3 with a 3 s fallback: when the model calls a finished sentence unfinished,
+# the turn waits 3 s of silence before the bot may answer, although the final transcript is already in.
+# Measured 12 Dec 2026, pipecat 1.16 + 1.1.10 against asrv2prod, language auto, English / Hindi /
+# Hinglish, clean and phone audio: that happened on 23, 6 and 25 of 72 turns (LLM turn about 3.4 s after
+# the speaker stopped). A 1.5 s fallback took those turns to about 2.0 s and left everything else as it
+# was: text identical on 81 of 81 turns, barge-in unchanged, no more sentences answered half-way. 1.0 s
+# answered 7 of 27 sentences with a long thinking pause half-way; 2.0 s was safe but saved less.
+_SMART_TURN_STOP_SECS = 1.5
+
 from shunyalabs._core._auth import TokenAuth, resolve_endpoint
 from shunyalabs._core._models import WsConnectionConfig
 from shunyalabs.asr._models import StreamingConfig, StreamingMessageType
@@ -191,6 +212,17 @@ class ShunyalabsSTTService(STTService):
     says it ended. The service also tells pipecat the transcript latency it should
     wait for at most (``ttfs_p99_latency``, 1.5 s; pass your own to override).
 
+    **Turn-taking defaults (pipecat 1.16+).** Like other STT services, this one
+    recommends the user turn strategies to pipecat, so a bot that sets none needs
+    no turn code of its own. The recommendation is pipecat's own default, Smart
+    Turn v3 after the bot's VAD, with one change: when the model calls a finished
+    sentence unfinished, the turn ends after 1.5 s of silence instead of 3 s
+    (``smart_turn_stop_secs``). Measured with pipecat 1.16 against asrv2prod, that
+    3 s wait hit about 1 turn in 4 in English and Hinglish; at 1.5 s those turns
+    reach the LLM about 1.4 s sooner, with transcripts, barge-in and half-answered
+    sentences unchanged. A bot that passes its own ``user_turn_strategies`` keeps
+    them; ``smart_turn_stop_secs=None`` leaves pipecat's defaults.
+
     **Turn-taking (opt-in).** With ``emit_turn_frames=True`` the first partial of
     an utterance proposes a turn start and the gateway's ``utterance_end`` proposes
     its end (``ProposedUserStartedSpeakingFrame`` / ``ProposedUserStoppedSpeakingFrame``
@@ -200,7 +232,10 @@ class ShunyalabsSTTService(STTService):
     instead of a second VAD guessing at the same thing from the same audio.
 
     **It must be paired with pipecat's external turn strategies**, because only
-    those consume these frames::
+    those consume these frames. On pipecat 1.16+ this service recommends them
+    itself when ``emit_turn_frames=True``, so a bot that sets no
+    ``user_turn_strategies`` gets them without code; older pipecat needs them
+    passed::
 
         from pipecat.processors.aggregators.llm_response_universal import (
             LLMContextAggregatorPair, LLMUserAggregatorParams,
@@ -227,7 +262,8 @@ class ShunyalabsSTTService(STTService):
       turn signal at all, since nothing is left to produce one.
 
     Left at the default, this service emits no speaking frames and turn detection
-    is entirely the transport VAD's job -- exactly as in 1.0.x.
+    is entirely the VAD's and turn model's job, as in 1.0.x (see "Turn-taking
+    defaults" for the fallback this service recommends on pipecat 1.16+).
 
     **Latency.** ``endpoint_silence_ms`` is the dominant control: it is pure
     wall-clock delay after the speaker stops before a final can be emitted. The
@@ -269,7 +305,14 @@ class ShunyalabsSTTService(STTService):
         emit_turn_frames: Propose turn starts and ends from the gateway's own
             endpointing (see above).
             Default ``False``; requires ``ExternalUserTurnStrategies`` on the
-            user aggregator. See the note above.
+            user aggregator, which this service recommends itself on pipecat
+            1.16+. See the note above.
+        smart_turn_stop_secs: On pipecat 1.16+, when the bot sets no
+            ``user_turn_strategies`` of its own, this service recommends
+            pipecat's default turn handling (Smart Turn v3) with this fallback
+            silence instead of pipecat's 3 s. Default 1.5 s (see "Turn-taking
+            defaults" above). ``None`` recommends nothing and leaves pipecat's
+            defaults. Ignored with ``emit_turn_frames``.
         commit_on_vad_stop: After ``VADUserStoppedSpeakingFrame`` and
             ``commit_delay_s`` of continued silence, send the buffered audio and
             :meth:`commit`, and mark the answering final ``finalized``. Default
@@ -321,10 +364,13 @@ class ShunyalabsSTTService(STTService):
         commit_on_turn_end: bool = False,
         turn_analyzer: Optional[BaseTurnAnalyzer] = None,
         turn_commit_languages: Optional[Iterable[str]] = None,
+        smart_turn_stop_secs: Optional[float] = _SMART_TURN_STOP_SECS,
         **kwargs,
     ) -> None:
         if commit_on_vad_stop and commit_on_turn_end:
             raise ValueError("commit_on_vad_stop and commit_on_turn_end are alternatives; pass one.")
+        if smart_turn_stop_secs is not None and not float(smart_turn_stop_secs) > 0:
+            raise ValueError("smart_turn_stop_secs must be above 0, or None for pipecat's own default.")
         # Initialize settings for pipecat >=0.0.95 (backward-compatible)
         if _STTSettings is not None:
             kwargs.setdefault("settings", _STTSettings(model=None, language=language))
@@ -369,6 +415,7 @@ class ShunyalabsSTTService(STTService):
         self._codeswitch = codeswitch
         self._model = model
         self._emit_turn_frames = emit_turn_frames
+        self._smart_turn_stop_secs = None if smart_turn_stop_secs is None else float(smart_turn_stop_secs)
         self._commit_on_vad_stop = commit_on_vad_stop
         self._commit_delay_s = max(0.0, float(commit_delay_s))
         self._commit_task = None       # the pending delayed commit, cancelled by a VAD start
@@ -436,6 +483,46 @@ class ShunyalabsSTTService(STTService):
             self._turn_analyzer.set_sample_rate(self.sample_rate)
         await self._connect()
 
+    # ------------------------------------------------------------------
+    # Turn strategies this service recommends (pipecat 1.16+)
+    # ------------------------------------------------------------------
+
+    def service_metadata_frame(self):
+        """The metadata frame broadcast at start, with the turn strategies this service recommends.
+
+        pipecat's user aggregator applies them unless the bot passed its own ``user_turn_strategies``,
+        which always win. With ``emit_turn_frames`` that is ``ExternalUserTurnStrategies``, the only
+        strategies that consume this service's turn proposals. Otherwise it is pipecat's own default,
+        Smart Turn v3 after a VAD, with the fallback silence set to ``smart_turn_stop_secs``.
+        """
+        frame = super().service_metadata_frame()
+        if frame is not None and _CAN_RECOMMEND_TURNS:
+            strategies = self._recommended_turn_strategies()
+            if strategies is not None:
+                frame.user_turn_strategies = strategies
+        return frame
+
+    def _recommended_turn_strategies(self):
+        """Build the recommendation, or None to leave pipecat's defaults. Never raises."""
+        try:
+            if self._emit_turn_frames:
+                from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
+                return ExternalUserTurnStrategies()
+            if self._smart_turn_stop_secs is None:
+                return None
+            from pipecat.audio.turn.smart_turn.base_smart_turn import SmartTurnParams
+            from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3
+            from pipecat.turns.user_stop import TurnAnalyzerUserTurnStopStrategy
+            from pipecat.turns.user_turn_strategies import UserTurnStrategies
+            analyzer = LocalSmartTurnAnalyzerV3(params=SmartTurnParams(stop_secs=self._smart_turn_stop_secs))
+            # start left unset: pipecat fills in its default start strategies (VAD, then transcription),
+            # so barge-in is exactly as without the recommendation.
+            return UserTurnStrategies(stop=[TurnAnalyzerUserTurnStopStrategy(turn_analyzer=analyzer)])
+        except Exception as e:  # a missing optional dependency must not stop the call
+            logger.warning("ShunyalabsSTTService: not recommending turn strategies (%s: %s); "
+                           "pipecat's defaults apply.", type(e).__name__, e)
+            return None
+
     async def stop(self, frame: EndFrame) -> None:
         self._ended = True
         await self._disconnect()
@@ -482,12 +569,32 @@ class ShunyalabsSTTService(STTService):
             return
         self._dispatch_q.put_nowait(coro)
 
-    def _flush_held(self, finalized: bool) -> None:
-        """Deliver finals held back at the segment cap; mark the last one finalized if asked."""
+    def _flush_held(self, finalized: bool, closing: Optional[TranscriptionFrame] = None) -> None:
+        """Deliver finals held back at the segment cap, with ``closing`` (the final that ended the
+        utterance) when there is one, as ONE transcription, marked finalized if asked.
+
+        One frame, not one per segment: pushed one after another, the pieces of a capped utterance
+        reach pipecat's turn-stop strategy as separate transcriptions, and a turn already judged
+        complete (Smart Turn's fallback silence, or its transcript wait, ran out while the pieces were
+        in flight) ends on the FIRST piece; the rest then opens a second turn and the bot answers
+        twice. Measured 12 Dec 2026 with pipecat 1.16 and a 1.5 s Smart Turn fallback: a 6 s English
+        sentence capped at 5 s, both pieces arriving 2.5 s after the speaker stopped, became two LLM
+        turns (1 of 216 turns). Joined, the turn gets the whole sentence whatever the timing.
+        """
         held, self._held = self._held, []
-        for i, frame in enumerate(held):
-            self._queue(self._push_transcription(
-                frame, refined=False, finalized=finalized and i == len(held) - 1))
+        if closing is not None:
+            held.append(closing)
+        if not held:
+            return
+        frame = held[-1]
+        if len(held) > 1:
+            frame = TranscriptionFrame(
+                text=" ".join(t for t in (f.text.strip() for f in held) if t),
+                user_id=frame.user_id,
+                timestamp=frame.timestamp,
+                language=frame.language,
+            )
+        self._queue(self._push_transcription(frame, refined=False, finalized=finalized))
 
     def _turn_started(self):
         """The turn-start signal: a proposal where pipecat has them, so it also interrupts the bot."""
@@ -671,18 +778,18 @@ class ShunyalabsSTTService(STTService):
                 )
                 if getattr(msg, "end_of_utterance", None) is False:
                     # Cut at the segment length cap: the speaker may still be talking.
-                    # Held, not pushed, until the next final (then it goes first,
-                    # unmarked) or utterance_end (then it is the end, marked
-                    # finalized). Pushed now, a turn-stop strategy could take it as
+                    # Held, not pushed, until the final that ends the utterance (then
+                    # both go out joined as one transcription) or utterance_end (then
+                    # it is the end). Pushed now, a turn-stop strategy could take it as
                     # the whole turn.
                     self._held.append(frame)
                     return
 
-                # This final ends the utterance: it goes out marked finalized, so
-                # pipecat's turn-stop strategy stops waiting for text the moment it
-                # arrives instead of running out a fixed timer first.
-                self._flush_held(finalized=False)
-                _schedule(self._push_transcription(frame, refined=False, finalized=True))
+                # This final ends the utterance: it goes out marked finalized, joined
+                # with any piece held at the segment cap, so pipecat's turn-stop
+                # strategy gets the whole utterance at once and stops waiting for text
+                # the moment it arrives instead of running out a fixed timer first.
+                self._flush_held(finalized=True, closing=frame)
 
                 if opened and self._close_turn():
                     # Nothing preceded this final, so it IS the entire turn. Close
