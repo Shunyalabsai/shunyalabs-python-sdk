@@ -31,7 +31,7 @@ import logging
 import threading
 import os
 import time
-from typing import AsyncGenerator, Iterable, Optional
+from typing import AsyncGenerator, Iterable, Optional, Sequence, Union
 
 from pipecat.frames.frames import (
     CancelFrame,
@@ -94,6 +94,8 @@ except ImportError:
 # answered 7 of 27 sentences with a long thinking pause half-way; 2.0 s was safe but saved less.
 _SMART_TURN_STOP_SECS = 1.5
 
+from pydantic import field_validator
+
 from shunyalabs._core._auth import TokenAuth, resolve_endpoint
 from shunyalabs._core._models import WsConnectionConfig
 from shunyalabs.asr._models import StreamingConfig, StreamingMessageType
@@ -102,10 +104,49 @@ from shunyalabs.asr._streaming import ASRStreamingConnection, AsyncStreamingASR
 from . import _CLIENT_ID
 
 
+try:   # shunyalabsai 1.1.2+ has the one shared implementation
+    from shunyalabs.asr._models import normalize_boost_phrases as _normalize_boost_phrases
+except ImportError:   # older shunyalabsai: same rules, kept here so the plugin needs no newer core
+    _BOOST_MAX_TERMS = 10
+
+    def _normalize_boost_phrases(value):
+        """Boost terms as the server's ``"A||B||C"`` field, or ``None`` when there are none."""
+        if value is None:
+            return None
+        if isinstance(value, str):
+            raw = value.replace("||", "\n").splitlines()
+        elif isinstance(value, (list, tuple)):
+            raw = []
+            for item in value:
+                if not isinstance(item, str):
+                    raise TypeError(f"boost_phrases items must be strings, got {type(item).__name__}")
+                raw.extend(item.replace("||", "\n").splitlines())
+        else:
+            raise TypeError(f"boost_phrases must be a list of strings or a string, got {type(value).__name__}")
+        terms, seen = [], set()
+        for t in raw:
+            t = " ".join(t.split())
+            if t and t.lower() not in seen:
+                seen.add(t.lower())
+                terms.append(t)
+        if len(terms) > _BOOST_MAX_TERMS:
+            logging.getLogger(__name__).warning(
+                "boost_phrases: %d terms given, keeping the first %d (the server's limit)", len(terms), _BOOST_MAX_TERMS)
+            terms = terms[:_BOOST_MAX_TERMS]
+        return "||".join(terms) if terms else None
+
+
 class _PluginStreamingConfig(StreamingConfig):
-    """The core's config plus ``client``, so the init frame says which plugin version is calling."""
+    """The core's config plus ``client``, so the init frame says which plugin version is calling, and
+    ``boost_phrases`` (defined here too, so it works with a core that predates it)."""
 
     client: Optional[str] = None
+    boost_phrases: Optional[str] = None
+
+    @field_validator("boost_phrases", mode="before")
+    @classmethod
+    def _boost(cls, v):
+        return _normalize_boost_phrases(v)
 
 logger = logging.getLogger(__name__)
 
@@ -302,6 +343,11 @@ class ShunyalabsSTTService(STTService):
             ``final_refined``). With other languages, a ``final_refined`` with
             corrected scripts follows each ``final``.
         model: Explicit model/tier. ``None`` lets the gateway route on language.
+        boost_phrases: Up to 10 domain terms the caller is likely to say -- names, brands, exam
+            and product names, for example ``["NEET", "JEE", "Aakash Digital"]`` -- that the
+            recognizer should favour. A list, or one ``"A||B"`` string; blanks and repeats are
+            dropped and only the first 10 are kept. ``None`` (default) sends nothing, so the
+            stream is exactly as before.
         emit_turn_frames: Propose turn starts and ends from the gateway's own
             endpointing (see above).
             Default ``False``; requires ``ExternalUserTurnStrategies`` on the
@@ -358,6 +404,7 @@ class ShunyalabsSTTService(STTService):
         vad: Optional[str] = None,
         codeswitch: Optional[bool] = None,
         model: Optional[str] = None,
+        boost_phrases: Optional[Union[Sequence[str], str]] = None,
         emit_turn_frames: bool = False,
         commit_on_vad_stop: bool = False,
         commit_delay_s: float = _COMMIT_DELAY_S,
@@ -414,6 +461,8 @@ class ShunyalabsSTTService(STTService):
         self._vad = vad
         self._codeswitch = codeswitch
         self._model = model
+        # Normalised (and checked) now, so a wrong type fails when the service is built, not mid-call.
+        self._boost_phrases = _normalize_boost_phrases(boost_phrases)
         self._emit_turn_frames = emit_turn_frames
         self._smart_turn_stop_secs = None if smart_turn_stop_secs is None else float(smart_turn_stop_secs)
         self._commit_on_vad_stop = commit_on_vad_stop
@@ -636,6 +685,7 @@ class ShunyalabsSTTService(STTService):
                 vad=self._vad,
                 codeswitch=self._codeswitch,
                 model=self._model,
+                boost_phrases=self._boost_phrases,
             )
 
             self._conn = await streaming.stream(config=config)

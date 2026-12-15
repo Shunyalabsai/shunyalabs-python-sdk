@@ -8,10 +8,11 @@ ASR Gateway schema so that round-tripping is lossless.
 from __future__ import annotations
 
 import json
+import logging
 from enum import Enum
 from typing import Any, Dict, List, Optional, Union
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 
 # ---------------------------------------------------------------------------
@@ -133,6 +134,46 @@ class TranscriptionResult(BaseModel):
 # Streaming models  (WS /v1/realtime)
 # ---------------------------------------------------------------------------
 
+#: Most boost terms one stream takes. The server keeps the first 10 and drops the rest
+#: (measured: 10 terms cost about +11 ms median; 50 took p90 last-final latency from 120 to 620 ms).
+BOOST_MAX_TERMS = 10
+
+_log = logging.getLogger("shunyalabs.asr")
+
+
+def normalize_boost_phrases(value: Any) -> Optional[str]:
+    """Boost terms as the server's ``"A||B||C"`` field, or ``None`` when there are none.
+
+    Takes a list (or tuple) of strings, or one string already joined with ``||`` or newlines.
+    Strips each term, drops blanks and case-insensitive repeats, keeps the first
+    :data:`BOOST_MAX_TERMS` (with a warning when more were given). ``None`` or an empty
+    list gives ``None``, so the config frame is exactly what it was without the option.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        raw = value.replace("||", "\n").splitlines()
+    elif isinstance(value, (list, tuple)):
+        raw = []
+        for item in value:
+            if not isinstance(item, str):
+                raise TypeError(f"boost_phrases items must be strings, got {type(item).__name__}")
+            raw.extend(item.replace("||", "\n").splitlines())
+    else:
+        raise TypeError(f"boost_phrases must be a list of strings or a string, got {type(value).__name__}")
+    terms: List[str] = []
+    seen = set()
+    for t in raw:
+        t = " ".join(t.split())
+        if t and t.lower() not in seen:
+            seen.add(t.lower())
+            terms.append(t)
+    if len(terms) > BOOST_MAX_TERMS:
+        _log.warning("boost_phrases: %d terms given, keeping the first %d (the server's limit)",
+                     len(terms), BOOST_MAX_TERMS)
+        terms = terms[:BOOST_MAX_TERMS]
+    return "||".join(terms) if terms else None
+
 
 class StreamingConfig(BaseModel):
     """Configuration sent as the first JSON frame over the WebSocket.
@@ -198,6 +239,17 @@ class StreamingConfig(BaseModel):
     #: Explicit model/tier selection. Leave unset to let the gateway route on
     #: language.
     model: Optional[str] = None
+
+    #: Domain terms to bias recognition toward: names, brands, exam names, product words the
+    #: caller is likely to say (for example ``["NEET", "JEE", "Aakash Digital"]``). Up to 10;
+    #: a list or one ``"A||B"`` string. Sent as the server's ``boost_phrases`` field. Leave it
+    #: unset when there is no such list: nothing is sent and the stream is unchanged.
+    boost_phrases: Optional[str] = None
+
+    @field_validator("boost_phrases", mode="before")
+    @classmethod
+    def _normalize_boost_phrases(cls, v: Any) -> Optional[str]:
+        return normalize_boost_phrases(v)
 
     def to_ws_payload(self) -> Dict[str, Any]:
         """Return the dict to serialise as the WebSocket config frame.

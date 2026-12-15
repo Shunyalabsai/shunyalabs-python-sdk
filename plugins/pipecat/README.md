@@ -105,6 +105,7 @@ Real-time streaming speech-to-text over WebSocket. Maintains a persistent connec
 | `language`    | `str` | `"auto"`                     | Language code (e.g. `"en"`, `"hi"`) or `"auto"` for auto-detection. |
 | `url`         | `str` | `wss://asrv2prod.shunyalabs.ai/v1/realtime` | WebSocket endpoint URL.                              |
 | `sample_rate` | `int` | `16000`                      | Expected audio sample rate in Hz. Must match transport input.       |
+| `boost_phrases` | `list[str]` | `None` | Up to 10 names or terms your callers are likely to say (people, brands, exam or product names), for example `["NEET", "JEE", "Aakash Digital"]`. The recognizer favours them. Extra terms past 10 are dropped. Leave unset for no change. |
 | `smart_turn_stop_secs` | `float` | `1.5` | Pipecat 1.16+: the silence after which a turn ends when the turn model thinks the caller is not finished (Pipecat's own default is 3 s). `None` leaves Pipecat's defaults. See "Turn-taking" below. |
 
 ### Turn-taking (Pipecat 1.16+)

@@ -59,6 +59,7 @@ session = AgentSession(
 | `ws_url` | `str` | `wss://asrv2prod.shunyalabs.ai/v1/realtime` | WebSocket streaming endpoint URL. |
 | `endpoint_silence_ms` | `int` | `None` | Silence before the service ends a segment. `None` takes the server default, 700 ms. |
 | `codeswitch` | `bool` | `None` | With `"hinglish"` (or `"hi"`/`"en"`), the language is picked per final: Hindi in Devanagari, English in Latin script. |
+| `boost_phrases` | `list[str]` | `None` | Up to 10 names or terms your callers are likely to say (people, brands, exam or product names), for example `["NEET", "JEE", "Aakash Digital"]`. The recognizer favours them on streams. Extra terms past 10 are dropped. Leave unset for no change. |
 
 ### Capabilities
 

@@ -2,6 +2,25 @@
 
 All notable changes to the Shunyalabs Python SDK and plugins are documented here.
 
+## [shunyalabsai 1.1.2, pipecat-shunyalabsai 1.1.14, livekit-plugins-shunyalabsai 1.1.8] - 2026-12-15
+
+### Added
+
+- **`boost_phrases` for streaming**: up to 10 names or terms the caller is likely to say (people, brands, exam
+  and product names). The recognizer favours them. `StreamingConfig(boost_phrases=...)` in the SDK,
+  `ShunyalabsSTTService(boost_phrases=...)` in the Pipecat plugin and `STT(boost_phrases=...)` in the LiveKit
+  plugin. A list, or one `"A||B"` string; blanks and repeats are dropped, the first 10 are kept (with a warning
+  past 10, the server's own limit). Sent as the server's existing `boost_phrases` field.
+- Unset (the default) sends nothing new: the config frame is exactly as before.
+- The plugins carry the option themselves, so they work with `shunyalabsai` 1.1.0 and later; 1.1.2 is not required.
+
+### Measured
+
+- Hindi-led Hinglish streams with names and terms (64 sentences, clean and phone audio, Hinglish model on
+  asrv2prod settings): names found 67% -> 83% (clean) and 50% -> 67% (phone); all terms 81% -> 87% and
+  75% -> 81%. No list term appeared where it was not spoken, and an unrelated list did not hurt 106 natural
+  Hinglish clips.
+
 ## [pipecat-shunyalabsai 1.1.13] - 2026-12-12
 
 Pipecat plugin only. Older pipecat support; no behaviour change on pipecat 1.x.
