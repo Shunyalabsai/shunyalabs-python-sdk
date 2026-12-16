@@ -37,3 +37,12 @@ def test_more_than_ten_keeps_ten():
 def test_wrong_type_fails_when_the_stt_is_built():
     with pytest.raises(TypeError):
         shunyalabs.STT(api_key="test-key", boost_phrases=[3])
+
+
+def test_vad_false_reaches_the_init_frame():
+    init = _init(codeswitch=True, vad=False)
+    assert init["vad"] is False
+
+
+def test_unset_sends_no_vad_field():
+    assert "vad" not in _init(codeswitch=True)

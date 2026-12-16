@@ -2,10 +2,54 @@
 
 All notable changes to the Shunyalabs Python SDK and plugins are documented here.
 
-## [shunyalabsai 1.1.2, pipecat-shunyalabsai 1.1.14, livekit-plugins-shunyalabsai 1.1.8] - 2026-12-15
+## [shunyalabsai 1.1.2, pipecat-shunyalabsai 1.1.14, livekit-plugins-shunyalabsai 1.1.8] - 2026-12-16
 
 ### Added
 
+- **End-of-session summary**: at the end of each call the plugins log one summary, so a slow call can be read
+  line by line from your own logs: where each line ends in the call, when its audio reached our server, how far
+  behind the clock the audio was by then, and our STT time (end of speech to final text), plus totals (STT time
+  p50/p90/max, audio received against clock time, the largest gap between audio packets). Numbers only, never
+  text. On by default (`session_summary=True`); pass `session_summary=False` to turn it off. The SDK gets
+  `StreamingConfig(session_summary=True)`, the `session_summary` message type (`StreamingSessionSummary`) and
+  `format_session_summary()`. Needs `shunyalabsai` 1.1.2; with an older core the plugins ask for nothing and
+  behave exactly as before. Servers without the summary ignore the request.
+- **Client-side checks in the summary**: the same log line also says how this machine did: whether audio reached
+  the plugin on time and whether the plugin sent it on time (how far behind the clock each was at the end, and at
+  worst), how fast each final was handed to the pipeline, and the event loop delay (p50/p90/max, and how often it
+  went over 0.5 s). The SDK gets `ClientTiming`. These are logged even when the server sends no summary.
+- **Live call log** (`log_timing`, on by default), so a call can be debugged from the bot's own logs. Every line
+  carries the client's clock time to the millisecond: connecting (time to open, session id, the settings the server
+  applied); every message from the server (partials, finals with language, confidence, audio length and whether
+  they end the utterance, utterance ends, refined finals, errors); every commit and end the plugin sends, and why;
+  in Pipecat, the pipeline's VAD start and stop, user and bot speaking and interruptions, and per turn the time from
+  the end of speech to the final coming back (what Pipecat's own STT latency metric measures); once a second, the
+  audio sent (packets, seconds of audio, how far behind the clock, the largest gap between packets); any event loop
+  stall over 0.5 s; reconnects, send failures, and the disconnect with totals. The end-of-session table gains, per
+  line, when the plugin sent the end of that speech, when its final came back, and the round trip. INFO level,
+  numbers and lengths only, never transcript text. `log_timing=False` turns it off.
+- **The whole Pipecat pipeline in the same log** (part of `log_timing`): the STT service adds one observer to its
+  pipeline (Pipecat's own observer mechanism, off the frame path), so the log shows the rest of the bot too, with
+  no change to the bot's code: when audio first enters the pipeline and the path it takes to the STT; every 5 s
+  the audio that came in, how much of it reached the STT, how long it took to get there and the largest gap (a
+  warning if none reached the STT, for example a muted or switched STT); each LLM request (number of messages),
+  first LLM text, end of response (characters), tool calls and results; TTS started, first audio and stopped
+  (seconds of audio); bot audio produced every 5 s; interruptions, user mute, service switches and errors;
+  Pipecat's metrics frames (TTFB, processing time, token and character usage, turn model) when the bot has metrics
+  on; one line per turn from the end of the user's speech to the final, the LLM request, the first LLM text, the
+  first TTS audio and the bot speaking (voice to voice); and totals when the call ends. Numbers only, never
+  transcript, prompt or reply text. Works on Pipecat 0.0.90 to 1.18.
+  The final's line and the turn line also count the partials that arrived after the VAD stop
+  (`partials_after_vad_stop`, `stt_partials_after_speech_end`) and give the time from the last partial to the
+  final. One or two are normal (a partial already on its way when speech stopped). More means the caller kept
+  talking quietly and the VAD missed it, so a long wait from the VAD stop is speech, not STT delay.
+- **`vad=False`**: turns our server's line ending off, for bots whose own VAD should decide where each line ends.
+  The server then never ends a line on silence. The Pipecat plugin commits at each VAD stop, after the same
+  silence the server would have waited (`endpoint_silence_ms`, 700 ms by default, counting the VAD's own
+  `stop_secs`), so line ends and latency stay the same; `commit_delay_s` overrides the wait. The LiveKit plugin
+  ends a line on each `flush()`. Without a commit, a line ends only at the server's length cap. Leaving `vad`
+  unset keeps the server's line ending exactly as before. `StreamingConfig(vad=False)` in the SDK.
+- The connect log line now shows the session id ("connected (session=...)") once the server sends it.
 - **`boost_phrases` for streaming**: up to 10 names or terms the caller is likely to say (people, brands, exam
   and product names). The recognizer favours them. `StreamingConfig(boost_phrases=...)` in the SDK,
   `ShunyalabsSTTService(boost_phrases=...)` in the Pipecat plugin and `STT(boost_phrases=...)` in the LiveKit
@@ -13,6 +57,24 @@ All notable changes to the Shunyalabs Python SDK and plugins are documented here
   past 10, the server's own limit). Sent as the server's existing `boost_phrases` field.
 - Unset (the default) sends nothing new: the config frame is exactly as before.
 - The plugins carry the option themselves, so they work with `shunyalabsai` 1.1.0 and later; 1.1.2 is not required.
+
+### Fixed
+
+- **A failed send left the old socket open** (Pipecat plugin, 1.1.13 and earlier). After a send failed, the
+  plugin opened a new connection without closing the old one, so the old session kept running on our server and
+  its receiver kept handing results to the service. The old socket is now closed (in the background, so audio
+  never waits on it), its frame dispatcher is stopped, and if the reconnect itself fails the audio is kept for the
+  next attempt instead of being dropped.
+- **Turns waited up to ~6 s on Pipecat 1.5 to 1.7** (Pipecat plugin 1.1.12 and 1.1.13). When the bot passes no
+  `user_turn_strategies`, the plugin recommends Smart Turn with a 1.5 s fallback. Pipecat applies that after the
+  StartFrame has passed, and up to 1.7 the new analyzer never got the sample rate, so it failed on every silent
+  frame after speech ("float division by zero") and the silence fallback never counted: a turn the model called
+  unfinished waited for more speech. The plugin now gives the analyzer the pipeline's input rate. Measured from a
+  laptop on Pipecat 1.7 against live, 10 sessions: pipeline errors 2462 -> 0; the LLM asked after the end of speech
+  p90 5.9 s -> 1.7 s, worst 6.1 s -> 3.0 s; transcripts identical. Pipecat 1.8+ set the rate itself and is
+  unchanged.
+- The server repeats `utterance_end` every ~0.7 s through a long silence. The live log now shows only the one
+  that closes a line and reports the rest as a count in the disconnect line.
 
 ### Measured
 
@@ -64,7 +126,7 @@ Pipecat plugin only. STT turn-taking; TTS unchanged.
   although the final transcript was already in. The service now recommends pipecat's own default with a
   1.5 s fallback (`smart_turn_stop_secs`, default 1.5; `None` recommends nothing). Start strategies and
   barge-in are pipecat's defaults, unchanged. A bot that passes its own `user_turn_strategies` keeps them.
-  Measured 12 Dec against asrv2prod with a bot built as EnableX builds theirs (pipecat 1.16, Silero VAD on
+  Measured 12 Dec against asrv2prod with a bot built as EnableX builds theirs (pipecat 1.16, the pipeline's VAD on
   the user aggregator, no turn strategies, language auto), English, Hindi and Hinglish, clean and phone
   audio, 81 sessions (243 turns) per version: turns waiting 2.5 s or more 59 -> 0; slowest tenth of LLM
   turns English 3.44 -> 1.91 s and Hinglish 3.46 -> 1.96 s, Hindi unchanged at 1.45 s; transcripts,
@@ -174,7 +236,7 @@ Earlier, 17 Nov, short sentence join only:
 ## [pipecat-shunyalabsai 1.1.10] - 2026-11-14
 
 Pipecat plugin only. Found by a real pipecat 1.16 pipeline test from a laptop against the live services
-(fake microphone and speaker, Silero VAD, scripted LLM), 1.1.6 and 1.1.9 in both turn setups.
+(fake microphone and speaker, the pipeline's VAD, scripted LLM), 1.1.6 and 1.1.9 in both turn setups.
 
 ### Fixed
 
@@ -357,7 +419,7 @@ option off, the plugin behaves as 1.1.6.
 - **`commit_on_turn_end`, with `turn_analyzer` and `turn_commit_languages`.** At each VAD stop the plugin
   asks a turn model (pipecat's Smart Turn v3.2 by default) whether the speaker has finished; if so it
   commits the segment at once and marks the answering final `finalized`, otherwise the gateway's 1000 ms
-  endpoint ends the segment as before. Measured live against 1.1.6 with Silero VAD in front (stop 0.2 s),
+  endpoint ends the segment as before. Measured live against 1.1.6 with the pipeline's VAD in front (stop 0.2 s),
   30 clips per language in ten languages, plus the same clips with 0.6 s of silence inserted mid-sentence:
   the final arrives about 0.6 s sooner (English p50 1.00 -> 0.41 s, Hindi 1.01 -> 0.40 s, Hinglish 1.28 ->
   0.69 s), but the model called 58-89% of the pauses inside a clip finished, so sentences were split and

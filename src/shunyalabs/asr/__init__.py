@@ -45,8 +45,10 @@ from ._models import (
     StreamingFinalSegment,
     StreamingMessageType,
     StreamingPartial,
+    StreamingSessionSummary,
     parse_streaming_message,
 )
+from ._summary import ClientTiming, format_session_summary
 
 # -- Batch clients ----------------------------------------------------------
 from ._batch import AsyncBatchASR, SyncBatchASR
@@ -68,6 +70,9 @@ __all__ = [
     "StreamingFinal",
     "StreamingDone",
     "StreamingError",
+    "StreamingSessionSummary",
+    "format_session_summary",
+    "ClientTiming",
     "parse_streaming_message",
     # Batch clients
     "AsyncBatchASR",

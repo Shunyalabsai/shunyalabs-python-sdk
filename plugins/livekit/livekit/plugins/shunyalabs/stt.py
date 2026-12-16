@@ -24,6 +24,7 @@ import asyncio
 import io
 import logging
 import os
+import time
 import wave
 from typing import Optional, Sequence, Union
 
@@ -56,6 +57,18 @@ from shunyalabs.asr._models import StreamingConfig, StreamingMessageType, Transc
 from shunyalabs.asr._streaming import ASRStreamingConnection, AsyncStreamingASR
 
 from ._version import _CLIENT_ID, __version__
+
+# End-of-session summary: needs shunyalabsai 1.1.2+, which knows the server's "session_summary"
+# message (older cores drop it with an "Unknown streaming message type" warning, so the plugin
+# only asks for it when the core can receive it).
+try:
+    from shunyalabs.asr._summary import ClientTiming as _ClientTiming
+    from shunyalabs.asr._summary import format_session_summary as _format_session_summary
+    _HAS_SUMMARY = hasattr(StreamingMessageType, "SESSION_SUMMARY")
+except ImportError:
+    _ClientTiming = None
+    _format_session_summary = None
+    _HAS_SUMMARY = False
 
 
 try:   # shunyalabsai 1.1.2+ has the one shared implementation
@@ -92,10 +105,13 @@ except ImportError:   # older shunyalabsai: same rules, kept here so the plugin 
 
 class _PluginStreamingConfig(StreamingConfig):
     """The core's config plus ``client``, so the init message says which plugin version is calling, and
-    ``boost_phrases`` (defined here too, so it works with a core that predates it)."""
+    ``boost_phrases`` and ``vad`` (defined here too, so ``vad=False`` and the terms work with a core
+    that predates them)."""
 
     client: Optional[str] = None
     boost_phrases: Optional[str] = None
+    vad: Optional[Union[bool, str]] = None
+    session_summary: Optional[bool] = None
 
     @field_validator("boost_phrases", mode="before")
     @classmethod
@@ -124,9 +140,11 @@ class STT(stt.STT):
         decode_every_ms: Interim-result cadence. ``None`` takes the server
             default (1280 ms on asrv2prod); clamped to 320-5000. Raising it lowers per-stream
             GPU cost at the price of coarser interim transcripts.
-        vad: ``"silero"`` to opt into model-based endpointing. Worth it on noisy
-            telephony audio, where energy thresholding can fail to register
-            silence at all and natural endpointing then never fires.
+        vad: Leave unset to let the server end each line on silence (the default).
+            ``False`` turns the server's line ending off: a line then ends when the stream is
+            flushed (``RecognizeStream.flush()``, which this plugin turns into a commit), or
+            at the server's length cap. Use it only when your agent flushes the stream at the
+            end of each utterance.
         codeswitch: With ``"hinglish"`` (or ``"hi"``/``"en"``), the gateway picks the
             language per final, so Hindi comes back in Devanagari and English in Latin
             script, with no ``final_refined``. With other languages, a ``final_refined``
@@ -138,6 +156,16 @@ class STT(stt.STT):
             recognizer should favour on streams. A list, or one ``"A||B"`` string; blanks and
             repeats are dropped and only the first 10 are kept. ``None`` (default) sends nothing,
             so the stream is exactly as before.
+        session_summary: Log one end-of-session summary per stream (default ``True``): per line,
+            where it ends in the call, when its audio reached the server, how far behind the
+            clock the audio was, the STT time and how fast the final was handed on; plus totals,
+            and this machine's side: whether audio reached the plugin on time, whether the plugin
+            sent it on time, and the event loop delay. Numbers only, never text. Needs
+            ``shunyalabsai`` 1.1.2 or later; with an older core nothing is asked for.
+        log_timing: Log timings as the stream runs (default ``True``): once a second, the audio the plugin
+            sent in that second; once per final, when it came back and how fast it was handed on. With
+            the summary on, its table also shows per line when the plugin sent the end of that speech,
+            when the final came back, and the round trip. INFO level; numbers only, never text.
     """
 
     def __init__(
@@ -149,10 +177,12 @@ class STT(stt.STT):
         ws_url: Optional[str] = None,
         endpoint_silence_ms: Optional[int] = None,
         decode_every_ms: Optional[int] = None,
-        vad: Optional[str] = None,
+        vad: Optional[Union[bool, str]] = None,
         codeswitch: Optional[bool] = None,
         model: Optional[str] = None,
         boost_phrases: Optional[Union[Sequence[str], str]] = None,
+        session_summary: bool = True,
+        log_timing: bool = True,
     ) -> None:
         super().__init__(
             capabilities=STTCapabilities(
@@ -187,10 +217,19 @@ class STT(stt.STT):
         self._endpoint_silence_ms = endpoint_silence_ms
         self._decode_every_ms = decode_every_ms
         self._vad = vad
+        if vad is False or str(vad).strip().lower() in ("false", "off", "no", "0"):
+            logger.info("shunyalabs STT: vad=False, the server will not end lines on silence; each line "
+                        "ends when the stream is flushed, or at the server's length cap.")
         self._codeswitch = codeswitch
         self._model = model
         # Normalised (and checked) now, so a wrong type fails when the STT is built, not mid-call.
         self._boost_phrases = _normalize_boost_phrases(boost_phrases)
+        self._session_summary = bool(session_summary) and _HAS_SUMMARY
+        self._log_timing = bool(log_timing) and _HAS_SUMMARY
+        self._log_events = bool(log_timing)     # the event lines need nothing from the core
+        if (session_summary or log_timing) and not _HAS_SUMMARY:
+            logger.info("shunyalabs STT: the end-of-session summary and the timing log need shunyalabsai 1.1.2 "
+                        "or later; continuing without them.")
 
     @property
     def model(self) -> str:
@@ -333,9 +372,61 @@ class STTStream(RecognizeStream):
             codeswitch=self._stt._codeswitch,
             model=self._stt._model,
             boost_phrases=self._stt._boost_phrases,
+            session_summary=(True if self._stt._session_summary else None),
         )
 
-        conn = await streaming.stream(config=config)
+        _t_open = time.perf_counter()
+        _counts = {"partial": 0, "final": 0}
+        _scope = {}
+
+        def _ev(what: str, **kv) -> None:
+            """log_timing: one event line with this machine's clock time to the millisecond. Never text."""
+            if not self._stt._log_events:
+                return
+            try:
+                # `conn` is bound only once the stream is open; before that there is no session id.
+                sid = getattr(conn, "session_id", None) if _scope.get("conn") else None
+                now = time.time()
+                ts = time.strftime("%H:%M:%S", time.localtime(now)) + ".%03d" % int((now % 1) * 1000)
+                extra = " ".join(f"{k}={v}" for k, v in kv.items() if v is not None)
+                logger.info("shunyalabs STT event session=%s %s %s%s", sid or "?", ts, what,
+                            (" " + extra) if extra else "")
+            except Exception:  # noqa: BLE001 - a log line must never break the stream
+                pass
+
+        def _ev_msg(kind: str, msg) -> None:
+            if kind in _counts:
+                _counts[kind] += 1
+                _counts["since_ue"] = _counts.get("since_ue", 0) + 1
+            text = getattr(msg, "text", None) or ""
+            _ev("server " + kind, seg=getattr(msg, "segment_id", None), chars=len(text),
+                lang=getattr(msg, "language", None), confidence=getattr(msg, "confidence", None),
+                audio_s=getattr(msg, "audio_duration_sec", None),
+                end_of_utterance=(getattr(msg, "end_of_utterance", None) if kind == "final" else None))
+
+        _ev("connecting", language=self._language, model=self._stt._model, codeswitch=self._stt._codeswitch,
+            vad=self._stt._vad, endpoint_silence_ms=self._stt._endpoint_silence_ms)
+        try:
+            conn = await streaming.stream(config=config)
+        except Exception as exc:
+            _ev("connect failed", after_ms=round((time.perf_counter() - _t_open) * 1000), error=type(exc).__name__)
+            raise
+        _scope["conn"] = True
+        _t_conn = time.perf_counter()
+        _applied = getattr(conn, "effective_config", None) or {}
+        _ev("connected", open_ms=round((_t_conn - _t_open) * 1000),
+            applied=",".join(f"{k}:{_applied[k]}" for k in (
+                "language", "sample_rate", "endpoint_silence_ms", "decode_every_ms", "vad", "codeswitch",
+                "boost_phrases", "session_summary", "detect_language") if k in _applied) or None)
+
+        def _timing_log(line: str) -> None:
+            logger.info("shunyalabs STT timing session=%s: %s", getattr(conn, "session_id", None) or "?", line)
+
+        ct = (_ClientTiming(bytes_per_s=32000, live_log=(_timing_log if self._stt._log_timing else None))
+              if (self._stt._session_summary or self._stt._log_timing) else None)
+        server_summary = []
+        if ct is not None:
+            ct.start_loop_probe()
 
         # The gateway clamps these and echoes the applied values; a silently
         # clamped latency setting otherwise gets diagnosed as "the ASR is slow".
@@ -361,6 +452,7 @@ class STTStream(RecognizeStream):
             # the gateway sent its message (pipecat's ordered dispatch, for LiveKit).
             @conn.on(StreamingMessageType.PARTIAL)
             async def on_partial(msg):
+                _ev_msg("partial", msg)
                 if msg.text:
                     # The first partial of a turn is the earliest speech evidence the
                     # gateway gives, so it opens the turn (as in the pipecat plugin).
@@ -403,6 +495,7 @@ class STTStream(RecognizeStream):
 
             @conn.on(StreamingMessageType.FINAL_REFINED)
             async def on_final_refined(msg):
+                _ev_msg("final_refined", msg)
                 # Code-switch refinement of a segment already delivered as FINAL,
                 # re-rendered in the correct scripts. Delivered as its own
                 # transcript rather than dropped.
@@ -420,6 +513,7 @@ class STTStream(RecognizeStream):
 
             @conn.on(StreamingMessageType.FINAL)
             async def on_final(msg):
+                _ev_msg("final", msg)
                 if not msg.text:
                     # Only reaches us with suppress_empty_finals off. No transcript
                     # and no usage (usage would tick once per ~0.7 s of quiet); it
@@ -430,6 +524,7 @@ class STTStream(RecognizeStream):
 
                 # A short answer ("Yes.", "Five.") can arrive as a final with no
                 # partial before it, so a final with text opens the turn too.
+                _t_final = time.perf_counter()
                 self._start_of_speech()
                 self._event_ch.send_nowait(
                     SpeechEvent(
@@ -441,6 +536,8 @@ class STTStream(RecognizeStream):
                         )],
                     )
                 )
+                if ct is not None:
+                    ct.final_handed_on(_t_final, getattr(msg, "segment_id", None))
                 audio_dur = msg.audio_duration_sec or 0.0
                 self._event_ch.send_nowait(
                     SpeechEvent(
@@ -456,22 +553,56 @@ class STTStream(RecognizeStream):
 
             @conn.on(StreamingMessageType.UTTERANCE_END)
             async def on_utterance_end(msg):
+                # Repeated through a long silence: log the one that closes a line, count the rest.
+                if _counts.get("since_ue"):
+                    _counts["since_ue"] = 0
+                    _ev("server utterance_end", seg=getattr(msg, "segment_id", None))
+                else:
+                    _counts["idle_ue"] = _counts.get("idle_ue", 0) + 1
                 # Closes a turn that no final with end_of_utterance closed (see above).
                 self._end_of_speech()
+
+            if ct is not None:
+                @conn.on(StreamingMessageType.SESSION_SUMMARY)
+                async def on_session_summary(msg):
+                    server_summary.append(msg)      # logged after the stream ends, with this machine's checks
+                    _ev("server session_summary", lines=len(getattr(msg, "lines", None) or []))
 
             # Send audio from LiveKit's input channel to the SDK connection
             async for data in self._input_ch:
                 if isinstance(data, rtc.AudioFrame):
                     pcm = data.data.tobytes()
+                    if ct is not None:
+                        ct.audio_in(len(pcm))
                     await conn.send_audio(pcm)
+                    if ct is not None:
+                        ct.audio_sent(len(pcm))
                 elif isinstance(data, self._FlushSentinel):
                     # `RecognizeStream.flush()` marks the end of a segment. It used to be dropped
                     # here, so the segment waited out the gateway's silence timer (endpoint_silence_ms).
                     # `commit` finalises it now and keeps the socket open for the next one.
                     await conn.commit()
+                    _ev("commit sent", reason="flush")
 
             # Input exhausted — signal end of stream
             await conn.end()
+            _ev("end sent")
 
         finally:
             await conn.close()
+            _ev("disconnected", after_s=round(time.perf_counter() - _t_conn, 1), partials=_counts["partial"],
+                finals=_counts["final"], idle_utterance_ends=_counts.get("idle_ue") or None)
+            if ct is not None:
+                ct.stop_loop_probe()
+                if not self._stt._session_summary:
+                    ct.result()         # the timing log only: logs the last partial second of audio sent
+                elif server_summary or ct.t0 is not None:
+                    try:
+                        _srv = server_summary[-1] if server_summary else None
+                        _lines = ((_srv.get("lines") if isinstance(_srv, dict) else getattr(_srv, "lines", None))
+                                  if _srv is not None else None)
+                        logger.info("shunyalabs STT session summary %s", _format_session_summary(
+                            _srv, client=ct.result(lines=_lines),
+                            session_id=getattr(conn, "session_id", None) or None))
+                    except Exception as exc:  # noqa: BLE001 - a summary must never break teardown
+                        logger.debug("shunyalabs STT: could not format the session summary: %s", exc)

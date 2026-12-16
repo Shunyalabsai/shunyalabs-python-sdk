@@ -838,15 +838,18 @@ A stream re-decodes its whole buffer on each tick, so this is the main control
 over what one connection costs to serve. It does not affect how quickly a
 `final` arrives.
 
-**`vad` — Endpointing detector**
+**`vad` — Server line ending**
+
+Leave it unset and the server ends each line on silence (`endpoint_silence_ms`).
+Set it to `False` when your own voice detector should decide where a line ends:
 
 ```python
-conn = await client.asr.stream(config=StreamingConfig(language="en", vad="silero"))
+conn = await client.asr.stream(config=StreamingConfig(language="en", vad=False))
+# ... send audio, then when your detector says the speaker stopped:
+await conn.commit()
 ```
 
-Worth setting on telephony audio. Energy-based endpointing can fail to register
-silence at all on a noisy line, and then natural endpointing never fires and the
-segment runs to its maximum length instead.
+With `vad=False` a line that is never committed ends only at the server's length cap.
 
 **`chunk_size_sec` and `silence_threshold_sec` — inert**
 

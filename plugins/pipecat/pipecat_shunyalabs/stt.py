@@ -104,6 +104,18 @@ from shunyalabs.asr._streaming import ASRStreamingConnection, AsyncStreamingASR
 from . import _CLIENT_ID
 
 
+# End-of-session summary: needs shunyalabsai 1.1.2+, which knows the server's "session_summary"
+# message (older cores drop it with an "Unknown streaming message type" warning, so the plugin
+# only asks for it when the core can receive it).
+try:
+    from shunyalabs.asr._summary import ClientTiming as _ClientTiming
+    from shunyalabs.asr._summary import format_session_summary as _format_session_summary
+    _HAS_SUMMARY = hasattr(StreamingMessageType, "SESSION_SUMMARY")
+except ImportError:
+    _ClientTiming = None
+    _format_session_summary = None
+    _HAS_SUMMARY = False
+
 try:   # shunyalabsai 1.1.2+ has the one shared implementation
     from shunyalabs.asr._models import normalize_boost_phrases as _normalize_boost_phrases
 except ImportError:   # older shunyalabsai: same rules, kept here so the plugin needs no newer core
@@ -138,10 +150,13 @@ except ImportError:   # older shunyalabsai: same rules, kept here so the plugin 
 
 class _PluginStreamingConfig(StreamingConfig):
     """The core's config plus ``client``, so the init frame says which plugin version is calling, and
-    ``boost_phrases`` (defined here too, so it works with a core that predates it)."""
+    ``boost_phrases`` and ``vad`` (defined here too, so ``vad=False`` and the terms work with a core
+    that predates them)."""
 
     client: Optional[str] = None
     boost_phrases: Optional[str] = None
+    vad: Optional[Union[bool, str]] = None
+    session_summary: Optional[bool] = None
 
     @field_validator("boost_phrases", mode="before")
     @classmethod
@@ -151,6 +166,15 @@ class _PluginStreamingConfig(StreamingConfig):
 logger = logging.getLogger(__name__)
 
 _DEFAULT_WS_URL = "wss://asrv2prod.shunyalabs.ai/v1/realtime"
+
+
+def _host_of(url) -> Optional[str]:
+    """The host of a URL, for the connect log line (never the query string, which can carry a token)."""
+    try:
+        from urllib.parse import urlsplit
+        return urlsplit(str(url)).hostname
+    except Exception:  # noqa: BLE001
+        return None
 
 # 100 ms of 16 kHz mono int16. Was 4096 (256 ms), on the belief that the gateway
 # needed ~4 KB blocks for its VAD; the opposite is true. The server computes one
@@ -180,6 +204,10 @@ _TTFS_P99_DEFAULT_S = 1.5
 # CER (10.6% -> 23.2%), and a 0.4 s delay still cost English accuracy (CER 2.2% -> 2.6%, 30 clips).
 # A VAD start inside the window cancels the commit, so a pause is not a cut.
 _COMMIT_DELAY_S = 0.8
+
+# vad=False: the silence a line waits before this service commits it, when endpoint_silence_ms is not
+# set -- the server's own default, so turning the server's line ending off keeps line ends and latency.
+_LINE_SILENCE_MS = 700
 
 # Languages commit_on_turn_end runs for unless told otherwise: Smart Turn v3.2's training languages
 # (pipecat-ai/smart-turn README: 23, among them English, Hindi, Bengali and Marathi) that the gateway
@@ -336,8 +364,13 @@ class ShunyalabsSTTService(STTService):
         decode_every_ms: Interim-result cadence. ``None`` takes the server
             default (1280 ms on asrv2prod). Raising it cuts per-stream GPU cost at the price of
             coarser partials. Server clamps to 320-5000.
-        vad: ``"silero"`` to opt into model-based endpointing, worth it on noisy
-            telephony audio where energy thresholding may never register silence.
+        vad: Leave unset to let the server end each line on silence (the default).
+            ``False`` turns the server's line ending off, for a bot whose own VAD should decide
+            where each line ends: this service then commits at each VAD stop (``commit_on_vad_stop``
+            is switched on unless ``commit_on_turn_end`` is set), after the same silence the server
+            would have waited (``endpoint_silence_ms``, 700 ms by default, counting the VAD's own
+            ``stop_secs``), so line ends and latency stay as they were. Needs a VAD in the
+            pipeline: without one, a line ends only at the server's length cap.
         codeswitch: With ``"hi"`` or ``"en"``, selects the Hinglish model, which
             writes Hindi in Devanagari and English in Latin script itself (no
             ``final_refined``). With other languages, a ``final_refined`` with
@@ -348,6 +381,31 @@ class ShunyalabsSTTService(STTService):
             recognizer should favour. A list, or one ``"A||B"`` string; blanks and repeats are
             dropped and only the first 10 are kept. ``None`` (default) sends nothing, so the
             stream is exactly as before.
+        session_summary: Log one end-of-session summary per call (default ``True``): per line,
+            where it ends in the call, when its audio reached the server, how far behind the
+            clock the audio was, the STT time and how fast the final was handed to the pipeline;
+            plus totals, and this machine's side: whether audio reached the plugin on time, whether
+            the plugin sent it on time, and the event loop delay. Numbers only, never text. Needs
+            ``shunyalabsai`` 1.1.2 or later; with an older core nothing is asked for.
+        log_timing: Log the whole call as it runs (default ``True``), so it can be debugged from the
+            bot's own logs. Each line carries this machine's clock time to the millisecond:
+            connecting (time to open, the session id, the settings the server applied); every message
+            from the server (partials, finals with language, confidence, audio length and whether they
+            end the utterance, utterance ends, refined finals, errors); every commit and end the plugin
+            sends and why; the pipeline's VAD start and stop, user and bot speaking, interruptions, and
+            for each turn the time from the end of speech (VAD stop less its ``stop_secs``) to the final
+            coming back, which is what pipecat's own STT latency metric measures; once a second the audio
+            sent (packets, seconds of audio, how far behind the clock, the largest gap); any event loop
+            stall over 0.5 s; reconnects, send failures and the disconnect with totals. It also adds one
+            observer to the pipeline (pipecat's own mechanism, off the frame path) that logs the rest of
+            the bot: audio entering the pipeline and how long it takes to reach this service, LLM requests,
+            first text and end of response, tool calls, TTS start, first audio and stop, bot audio,
+            interruptions, user mute, service switches, errors, pipecat's metrics frames, one line per turn
+            from the end of speech to the bot speaking, and totals at the end. With the summary
+            on, its table also shows per line when the plugin sent the end of that speech, when the
+            final came back, and the round trip. INFO level on the ``pipecat_shunyalabs.stt`` logger.
+            Numbers and lengths only, never transcript text. The per-second audio lines and the summary
+            columns need ``shunyalabsai`` 1.1.2.
         emit_turn_frames: Propose turn starts and ends from the gateway's own
             endpointing (see above).
             Default ``False``; requires ``ExternalUserTurnStrategies`` on the
@@ -366,7 +424,8 @@ class ShunyalabsSTTService(STTService):
             faster on English and Hindi and less accurate on Hinglish. Needs a
             VAD in the pipeline; without one nothing changes.
         commit_delay_s: Silence after the VAD stop before committing (default
-            0.8 s). A VAD start inside it cancels the commit, so a mid-sentence
+            0.8 s; with ``vad=False``, the rest of ``endpoint_silence_ms`` after the VAD's
+            ``stop_secs``). A VAD start inside it cancels the commit, so a mid-sentence
             pause does not split the sentence -- splitting at short pauses costs
             accuracy (Hindi CER doubled at 300 ms; English worse at 0.4 s).
         commit_on_turn_end: At each ``VADUserStoppedSpeakingFrame``, ask a turn
@@ -375,7 +434,7 @@ class ShunyalabsSTTService(STTService):
             and the gateway's endpoint ends the segment as before. Default
             ``False``. Needs a VAD in the pipeline. Only for ``language`` in
             ``turn_commit_languages``; an alternative to ``commit_on_vad_stop``.
-            Measured live with Smart Turn v3.2 and Silero (stop 0.2 s), 30 clips
+            Measured live with Smart Turn v3.2 and the pipeline's VAD (stop 0.2 s), 30 clips
             per language: the final arrives 0.4-0.7 s after the speaker stops
             instead of about 1.0 s (gateway default then 1000 ms), but the model called 58-89% of the pauses
             inside a clip finished, so sentences are split and accuracy drops
@@ -401,13 +460,15 @@ class ShunyalabsSTTService(STTService):
         min_send_bytes: int = _MIN_SEND_BYTES,
         endpoint_silence_ms: Optional[int] = None,
         decode_every_ms: Optional[int] = None,
-        vad: Optional[str] = None,
+        vad: Optional[Union[bool, str]] = None,
         codeswitch: Optional[bool] = None,
         model: Optional[str] = None,
         boost_phrases: Optional[Union[Sequence[str], str]] = None,
+        session_summary: bool = True,
+        log_timing: bool = True,
         emit_turn_frames: bool = False,
         commit_on_vad_stop: bool = False,
-        commit_delay_s: float = _COMMIT_DELAY_S,
+        commit_delay_s: Optional[float] = None,
         commit_on_turn_end: bool = False,
         turn_analyzer: Optional[BaseTurnAnalyzer] = None,
         turn_commit_languages: Optional[Iterable[str]] = None,
@@ -416,6 +477,11 @@ class ShunyalabsSTTService(STTService):
     ) -> None:
         if commit_on_vad_stop and commit_on_turn_end:
             raise ValueError("commit_on_vad_stop and commit_on_turn_end are alternatives; pass one.")
+        # vad=False: the server no longer ends lines on silence, so this service must. Commit at the
+        # VAD stop unless the bot chose commit_on_turn_end.
+        vad_off = vad is False or str(vad).strip().lower() in ("false", "off", "no", "0")
+        if vad_off and not commit_on_turn_end:
+            commit_on_vad_stop = True
         if smart_turn_stop_secs is not None and not float(smart_turn_stop_secs) > 0:
             raise ValueError("smart_turn_stop_secs must be above 0, or None for pipecat's own default.")
         # Initialize settings for pipecat >=0.0.95 (backward-compatible)
@@ -424,7 +490,10 @@ class ShunyalabsSTTService(STTService):
         # A committed final is measured, not guessed: tell the turn-stop strategy so it does not
         # wait its 1.0 s default for one. Only pipecat versions that know the knob get it.
         if "ttfs_p99_latency" in inspect.signature(STTService.__init__).parameters:
-            kwargs.setdefault("ttfs_p99_latency", _TTFS_P99_S if commit_on_vad_stop else _TTFS_P99_DEFAULT_S)
+            # vad=False commits after the server's usual silence, so its finals land when the default
+            # path's do and keep the default path's safety net.
+            kwargs.setdefault("ttfs_p99_latency",
+                              _TTFS_P99_S if (commit_on_vad_stop and not vad_off) else _TTFS_P99_DEFAULT_S)
         super().__init__(sample_rate=sample_rate, **kwargs)
         self._api_key = api_key or os.environ.get("SHUNYALABS_API_KEY", "")
         if not self._api_key:
@@ -463,10 +532,35 @@ class ShunyalabsSTTService(STTService):
         self._model = model
         # Normalised (and checked) now, so a wrong type fails when the service is built, not mid-call.
         self._boost_phrases = _normalize_boost_phrases(boost_phrases)
+        self._session_summary = bool(session_summary) and _HAS_SUMMARY
+        self._log_timing = bool(log_timing) and _HAS_SUMMARY
+        self._log_events = bool(log_timing)   # the event lines need nothing from the core
+        self._timing_sid = None
+        self._ev_counts = {"partial": 0, "final": 0, "since_ue": 0, "idle_ue": 0}
+        self._ev_vad_stop = None        # (perf time of the last VAD stop, its stop_secs) until a final answers it
+        self._ev_after_stop = [0, None]  # partials with text since that VAD stop, and the last one's perf time
+        self._ev_t_connect = None
+        self._next_commit_reason = None
+        self._pipeline_log = None       # the pipeline observer (log_timing), added at setup
+        self._pipeline_in_rate = None   # the StartFrame's audio_in_sample_rate
+        self._recommended_analyzer = None   # the Smart Turn analyzer this service recommended, if any
+        self._ct = None                 # ClientTiming for the call, when the summary or the timing log is on
+        self._ct_meta = {}              # id(final frame) -> (seg, time it reached the plugin)
+        self._server_summary = None     # the server's session_summary message, logged at disconnect
+        if (session_summary or log_timing) and not _HAS_SUMMARY:
+            logger.info("ShunyalabsSTTService: the end-of-session summary and the per-second audio log need "
+                        "shunyalabsai 1.1.2 or later; continuing without them.")
         self._emit_turn_frames = emit_turn_frames
         self._smart_turn_stop_secs = None if smart_turn_stop_secs is None else float(smart_turn_stop_secs)
         self._commit_on_vad_stop = commit_on_vad_stop
-        self._commit_delay_s = max(0.0, float(commit_delay_s))
+        # None: with vad=False, wait out the rest of the server's silence (see _delayed_commit);
+        # otherwise the measured default.
+        if commit_delay_s is not None:
+            self._commit_delay_s = max(0.0, float(commit_delay_s))
+        else:
+            self._commit_delay_s = None if vad_off else _COMMIT_DELAY_S
+        self._vad_off = vad_off
+        self._line_silence_s = (endpoint_silence_ms if endpoint_silence_ms else _LINE_SILENCE_MS) / 1000.0
         self._commit_task = None       # the pending delayed commit, cancelled by a VAD start
         # Set when a VAD stop committed the turn; the next raw final is that commit's answer and
         # is marked finalized. Cleared on VAD start.
@@ -508,6 +602,8 @@ class ShunyalabsSTTService(STTService):
         # Serialize reconnects so a burst of audio frames arriving while the
         # socket is down cannot spawn several concurrent reconnect attempts.
         self._reconnect_lock = asyncio.Lock()
+        # Sockets being closed after a failed send; held so their close tasks are not garbage collected.
+        self._retiring = set()
         # Ordered frame dispatch, created on connect. Declared here so a
         # disconnect that runs before any connect cannot AttributeError.
         self._dispatch_q = None
@@ -525,12 +621,55 @@ class ShunyalabsSTTService(STTService):
     # Lifecycle
     # ------------------------------------------------------------------
 
+    async def setup(self, setup) -> None:
+        await super().setup(setup)
+        if self._log_events:
+            self._attach_pipeline_log(getattr(setup, "observer", None))
+
+    def _attach_pipeline_log(self, observer) -> None:
+        """log_timing: add one observer to this pipeline so the log shows the whole call, not only the STT.
+
+        pipecat's own observer mechanism: it runs on pipecat's observer task, off the frame path. One per
+        pipeline, whichever Shunyalabs STT is set up first. Never fails the call."""
+        try:
+            if observer is None or not hasattr(observer, "add_observer"):
+                self._ev("pipeline log off", reason="no_observer_in_this_pipecat")
+                return
+            if getattr(observer, "_shunyalabs_pipeline_log", None) is not None:
+                return
+            from ._pipeline_log import PipelineLog
+            plog = PipelineLog(self)
+            observer.add_observer(plog)
+            observer._shunyalabs_pipeline_log = plog
+            self._pipeline_log = plog
+        except Exception as exc:  # noqa: BLE001
+            self._ev("pipeline log off", reason=type(exc).__name__)
+
     async def start(self, frame: StartFrame) -> None:
         self._ended = False
+        self._pipeline_in_rate = getattr(frame, "audio_in_sample_rate", None)
         await super().start(frame)
         if self._turn_analyzer is not None:
             self._turn_analyzer.set_sample_rate(self.sample_rate)
+        self._rate_recommended_analyzer()
         await self._connect()
+
+    def _rate_recommended_analyzer(self) -> None:
+        """Give the recommended Smart Turn analyzer the pipeline's input sample rate.
+
+        The user aggregator applies a recommendation after the StartFrame has passed it. pipecat 1.8+ then
+        sets the analyzer's rate itself; pipecat up to 1.7 sets it only from the StartFrame, so the analyzer
+        stayed at 0 Hz and failed on every silent frame after speech ("float division by zero"): the
+        silence fallback never counted, and a turn the model called unfinished waited for more speech."""
+        a = self._recommended_analyzer
+        rate = self._pipeline_in_rate
+        if a is None or not rate:
+            return
+        try:
+            if not getattr(a, "sample_rate", 0):
+                a.set_sample_rate(int(rate))
+        except Exception:  # noqa: BLE001
+            pass
 
     # ------------------------------------------------------------------
     # Turn strategies this service recommends (pipecat 1.16+)
@@ -564,6 +703,8 @@ class ShunyalabsSTTService(STTService):
             from pipecat.turns.user_stop import TurnAnalyzerUserTurnStopStrategy
             from pipecat.turns.user_turn_strategies import UserTurnStrategies
             analyzer = LocalSmartTurnAnalyzerV3(params=SmartTurnParams(stop_secs=self._smart_turn_stop_secs))
+            self._recommended_analyzer = analyzer
+            self._rate_recommended_analyzer()
             # start left unset: pipecat fills in its default start strategies (VAD, then transcription),
             # so barge-in is exactly as without the recommendation.
             return UserTurnStrategies(stop=[TurnAnalyzerUserTurnStopStrategy(turn_analyzer=analyzer)])
@@ -575,12 +716,26 @@ class ShunyalabsSTTService(STTService):
     async def stop(self, frame: EndFrame) -> None:
         self._ended = True
         await self._disconnect()
+        self._finish_pipeline_log_soon()
         await super().stop(frame)
 
     async def cancel(self, frame: CancelFrame) -> None:
         self._ended = True
         await self._disconnect()
+        self._finish_pipeline_log_soon()
         await super().cancel(frame)
+
+    def _finish_pipeline_log_soon(self) -> None:
+        """The pipeline totals are logged when the end frame leaves the pipeline. pipecat stops its observer
+        tasks right after that and can drop the event, so log them from here too, half a second on; the
+        line is written once, whichever comes first."""
+        plog = self._pipeline_log
+        if plog is None:
+            return
+        try:
+            asyncio.get_running_loop().call_later(0.5, lambda: plog._finish(None))
+        except Exception:  # noqa: BLE001
+            pass
 
     async def cleanup(self) -> None:
         # Teardown also closes the connection: pipecat runs cleanup even when no EndFrame or
@@ -643,6 +798,11 @@ class ShunyalabsSTTService(STTService):
                 timestamp=frame.timestamp,
                 language=frame.language,
             )
+            if self._ct_meta:
+                # The joined frame is timed from the final that closed the utterance.
+                metas = [self._ct_meta.pop(id(f), None) for f in held]
+                if metas[-1] is not None:
+                    self._ct_meta[id(frame)] = metas[-1]
         self._queue(self._push_transcription(frame, refined=False, finalized=finalized))
 
     def _turn_started(self):
@@ -660,6 +820,10 @@ class ShunyalabsSTTService(STTService):
 
     async def _connect(self) -> None:
         """Open a streaming ASR connection via the SDK."""
+        _t_open = time.perf_counter()
+        self._ev("connecting", language=self._language, model=self._model, codeswitch=self._codeswitch,
+                 sample_rate=self._sample_rate, vad=self._vad, endpoint_silence_ms=self._endpoint_silence_ms,
+                 commit_on_vad_stop=self._commit_on_vad_stop or None)
         try:
             # arg -> token-provided endpoint -> env var -> default (re-resolved each connect).
             self._ws_url = resolve_endpoint(
@@ -686,9 +850,25 @@ class ShunyalabsSTTService(STTService):
                 codeswitch=self._codeswitch,
                 model=self._model,
                 boost_phrases=self._boost_phrases,
+                session_summary=(True if self._session_summary else None),
             )
 
             self._conn = await streaming.stream(config=config)
+            self._timing_sid = getattr(self._conn, "session_id", None)
+            self._ev_counts = {"partial": 0, "final": 0, "since_ue": 0, "idle_ue": 0}
+            self._ev_t_connect = time.perf_counter()
+            _applied = getattr(self._conn, "effective_config", None) or {}
+            self._ev("connected", open_ms=round((self._ev_t_connect - _t_open) * 1000),
+                     host=_host_of(self._ws_url),
+                     applied=",".join(f"{k}:{_applied[k]}" for k in (
+                         "language", "sample_rate", "endpoint_silence_ms", "decode_every_ms", "vad", "codeswitch",
+                         "boost_phrases", "session_summary", "detect_language") if k in _applied) or None)
+            if self._session_summary or self._log_timing:
+                # One ClientTiming per call: a reconnect mid-call keeps counting the same call.
+                if self._ct is None:
+                    self._ct = _ClientTiming(bytes_per_s=int(self._sample_rate) * 2,
+                                             live_log=(self._timing_log if self._log_timing else None))
+                self._ct.start_loop_probe()
 
             # The gateway clamps the tuning knobs and echoes the applied values.
             # Log when what took effect differs from what was asked for -- a
@@ -730,6 +910,10 @@ class ShunyalabsSTTService(STTService):
             # consumer, FIFO: frames reach the pipeline in the order the gateway
             # sent them. No added latency -- the work is the same, only serialised
             # -- and it fixes every event type rather than this one symptom.
+            if self._dispatch_q is not None:
+                # A reconnect: the previous connection's dispatcher delivers what it already
+                # holds, then stops, instead of waiting forever on a queue nothing feeds.
+                self._dispatch_q.put_nowait(None)
             self._dispatch_q = asyncio.Queue()
 
             async def _dispatch_worker():
@@ -758,6 +942,7 @@ class ShunyalabsSTTService(STTService):
 
             @self._conn.on(StreamingMessageType.PARTIAL)
             async def on_partial(msg):
+                self._ev_msg("partial", msg)
                 if not msg.text:
                     return
                 # First partial of an utterance is the earliest speech evidence the
@@ -782,6 +967,13 @@ class ShunyalabsSTTService(STTService):
 
             @self._conn.on(StreamingMessageType.UTTERANCE_END)
             async def on_utterance_end(msg):
+                # The server repeats utterance_end through a long silence. Log the one that closes a
+                # line; count the rest and report them at the disconnect.
+                if self._ev_counts.get("since_ue"):
+                    self._ev_counts["since_ue"] = 0
+                    self._ev("server utterance_end", seg=getattr(msg, "segment_id", None))
+                elif self._log_events:
+                    self._ev_counts["idle_ue"] = self._ev_counts.get("idle_ue", 0) + 1
                 # The speaker stopped. Sent after every real endpoint, never after a
                 # segment cut at the length cap mid-speech -- which is what makes it a
                 # turn boundary where a bare `final` is not. It is also the ONLY end
@@ -794,6 +986,7 @@ class ShunyalabsSTTService(STTService):
 
             @self._conn.on(StreamingMessageType.FINAL)
             async def on_final(msg):
+                self._ev_msg("final", msg)
                 if not msg.text:
                     # An empty final is the gateway re-endpointing on continued
                     # silence (only sent with suppress_empty_finals off). Not speech,
@@ -826,6 +1019,8 @@ class ShunyalabsSTTService(STTService):
                     timestamp=str(time.time()),
                     language=_to_language(msg.language),
                 )
+                if self._ct is not None:
+                    self._ct_meta[id(frame)] = (getattr(msg, "segment_id", None), time.perf_counter())
                 if getattr(msg, "end_of_utterance", None) is False:
                     # Cut at the segment length cap: the speaker may still be talking.
                     # Held, not pushed, until the final that ends the utterance (then
@@ -849,6 +1044,7 @@ class ShunyalabsSTTService(STTService):
 
             @self._conn.on(StreamingMessageType.FINAL_REFINED)
             async def on_final_refined(msg):
+                self._ev_msg("final_refined", msg)
                 # Code-switch refinement of a segment already delivered as FINAL. Raw finals
                 # are never held back waiting for this, so it arrives afterwards and is pushed
                 # as its own transcription rather than being dropped. Its existence means raw
@@ -868,15 +1064,49 @@ class ShunyalabsSTTService(STTService):
             @self._conn.on(StreamingMessageType.ERROR)
             async def on_error(msg):
                 logger.error("ShunyalabsSTTService gateway error: %s", msg.message)
+                self._ev("server error", code=getattr(msg, "code", None))
+
+            if self._session_summary:
+                @self._conn.on(StreamingMessageType.SESSION_SUMMARY)
+                async def on_session_summary(msg):
+                    # Logged at disconnect, with this machine's timings, once the last final is out.
+                    self._server_summary = msg
+                    self._ev("server session_summary", lines=len(getattr(msg, "lines", None) or []))
 
             logger.info("ShunyalabsSTTService connected (session=%s)", self._conn.session_id)
         except Exception as exc:
             logger.error("ShunyalabsSTTService connection failed: %s", exc)
+            self._ev("connect failed", after_ms=round((time.perf_counter() - _t_open) * 1000),
+                     error=type(exc).__name__)
             raise
+
+    def _retire_conn(self, conn) -> None:
+        """Close a connection that is being replaced, in the background so audio never waits on it.
+
+        Up to 1.1.13 a failed send opened a new socket and left the old one open: the old session
+        kept running on the server, and its receiver kept handing results to this service.
+        """
+        if conn is None or conn.is_closed:
+            return
+        sid = getattr(conn, "session_id", None)
+        t0 = time.perf_counter()
+
+        async def _close():
+            try:
+                await asyncio.wait_for(conn.close(), timeout=5.0)
+                self._ev("old connection closed", old_session=sid,
+                         close_ms=round((time.perf_counter() - t0) * 1000))
+            except Exception as exc:  # noqa: BLE001
+                self._ev("old connection close failed", old_session=sid, error=type(exc).__name__)
+
+        task = asyncio.get_running_loop().create_task(_close())
+        self._retiring.add(task)
+        task.add_done_callback(self._retiring.discard)
 
     async def _disconnect(self) -> None:
         """Flush remaining audio, send END, and close the connection."""
         await self._cancel_pending_commit()
+        _sid = getattr(self._conn, "session_id", None) if self._conn is not None else None
         if self._conn and not self._conn.is_closed:
             if self._audio_buffer:
                 try:
@@ -886,8 +1116,9 @@ class ShunyalabsSTTService(STTService):
                 self._audio_buffer.clear()
             try:
                 await self._conn.end()
-            except Exception:
-                pass
+                self._ev("end sent")
+            except Exception as exc:
+                self._ev("end failed", error=type(exc).__name__)
             try:
                 await self._conn.close()
             except Exception:
@@ -911,6 +1142,7 @@ class ShunyalabsSTTService(STTService):
                 logger.exception("ShunyalabsSTTService: dispatcher shutdown failed")
         self._dispatch_q = None
         self._dispatch_task = None
+        self._log_session_summary(_sid)
         self._held = []
         self._refine_seen = False
         self._audio_buffer.clear()
@@ -924,6 +1156,120 @@ class ShunyalabsSTTService(STTService):
                 except Exception:
                     pass
         logger.info("ShunyalabsSTTService disconnected")
+        self._ev("disconnected", after_s=(round(time.perf_counter() - self._ev_t_connect, 1)
+                                          if self._ev_t_connect is not None else None),
+                 partials=self._ev_counts.get("partial"), finals=self._ev_counts.get("final"),
+                 idle_utterance_ends=self._ev_counts.get("idle_ue") or None)
+        self._ev_t_connect = None
+
+    def _ev(self, what: str, _at: Optional[float] = None, **kv) -> None:
+        """log_timing: one event line with this machine's clock time to the millisecond. Never text.
+
+        ``_at`` is the wall time the event happened, when it is logged a little later (pipeline lines)."""
+        if not self._log_events:
+            return
+        try:
+            conn = self._conn
+            sid = (getattr(conn, "session_id", None) if conn is not None else None) or self._timing_sid
+            now = _at if _at is not None else time.time()
+            ts = time.strftime("%H:%M:%S", time.localtime(now)) + ".%03d" % int((now % 1) * 1000)
+            extra = " ".join(f"{k}={v}" for k, v in kv.items() if v is not None)
+            logger.info("ShunyalabsSTTService event session=%s %s %s%s", sid or "?", ts, what,
+                        (" " + extra) if extra else "")
+        except Exception:  # noqa: BLE001 - a log line must never break the call
+            pass
+
+    def _ev_msg(self, kind: str, msg) -> None:
+        """A server message: its numbers, and for the first final after a VAD stop, the time from the end of
+        speech (VAD stop less stop_secs, as pipecat's STT latency metric counts it) to this final."""
+        if not self._log_events:
+            return
+        try:
+            if kind in self._ev_counts:
+                self._ev_counts[kind] += 1
+                self._ev_counts["since_ue"] = self._ev_counts.get("since_ue", 0) + 1
+            text = getattr(msg, "text", None) or ""
+            kv = {"seg": getattr(msg, "segment_id", None), "chars": len(text),
+                  "lang": getattr(msg, "language", None),
+                  "confidence": getattr(msg, "confidence", None),
+                  "audio_s": getattr(msg, "audio_duration_sec", None),
+                  "end_of_utterance": getattr(msg, "end_of_utterance", None) if kind == "final" else None,
+                  "server_ms": getattr(msg, "elapsed_ms", None)}
+            if kind == "partial" and text and self._ev_vad_stop is not None:
+                self._ev_after_stop = [self._ev_after_stop[0] + 1, time.perf_counter()]
+            if kind == "final" and text and self._ev_vad_stop is not None:
+                t_stop, stop_secs = self._ev_vad_stop
+                self._ev_vad_stop = None
+                now = time.perf_counter()
+                kv["after_vad_stop_ms"] = round((now - t_stop) * 1000)
+                if stop_secs is not None:
+                    kv["after_speech_end_ms"] = round((now - t_stop + float(stop_secs)) * 1000)
+                n_after, t_last = self._ev_after_stop
+                if n_after:
+                    # One or two are normal (a partial already on its way when speech stopped). More means the
+                    # server still heard speech (quiet speech the VAD missed): the wait to this final is mostly
+                    # the caller talking. The final came this long after the last partial.
+                    kv["partials_after_vad_stop"] = n_after
+                    kv["after_last_partial_ms"] = round((now - t_last) * 1000)
+                self._ev_after_stop = [0, None]
+            self._ev("server " + kind, **kv)
+        except Exception:  # noqa: BLE001
+            pass
+
+    _EV_FRAMES = ("VADUserStartedSpeakingFrame", "VADUserStoppedSpeakingFrame", "UserStartedSpeakingFrame",
+                  "UserStoppedSpeakingFrame", "InterruptionFrame", "StartInterruptionFrame", "StopInterruptionFrame",
+                  "BotStartedSpeakingFrame", "BotStoppedSpeakingFrame", "BotInterruptionFrame",
+                  "StartFrame", "EndFrame", "CancelFrame", "STTMuteFrame")
+
+    def _ev_frame(self, frame, direction=None) -> None:
+        """Pipeline frames that explain a turn: VAD, user and bot speaking, interruptions, start and end."""
+        try:
+            name = type(frame).__name__
+            if name not in self._EV_FRAMES:
+                return
+            kv = {}
+            if name == "VADUserStoppedSpeakingFrame":
+                stop_secs = getattr(frame, "stop_secs", None)
+                self._ev_vad_stop = (time.perf_counter(), stop_secs)
+                self._ev_after_stop = [0, None]
+                kv["stop_secs"] = stop_secs
+            elif name == "VADUserStartedSpeakingFrame":
+                self._ev_vad_stop = None
+                self._ev_after_stop = [0, None]
+                kv["start_secs"] = getattr(frame, "start_secs", None)
+            elif name == "STTMuteFrame":
+                kv["mute"] = getattr(frame, "mute", None)
+            if direction == FrameDirection.UPSTREAM:
+                kv["dir"] = "up"
+            self._ev("pipeline " + name.replace("Frame", ""), **kv)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _timing_log(self, line: str) -> None:
+        """log_timing: one line as the call runs (audio sent each second, each final coming back)."""
+        # The connection is gone by the time the last line is written at disconnect; keep its id.
+        conn = self._conn
+        sid = (getattr(conn, "session_id", None) if conn is not None else None) or getattr(self, "_timing_sid", None)
+        logger.info("ShunyalabsSTTService timing session=%s: %s", sid or "?", line)
+
+    def _log_session_summary(self, session_id) -> None:
+        """Log the end-of-session summary once per call: the server's lines and this machine's checks."""
+        ct, server, self._ct, self._server_summary = self._ct, self._server_summary, None, None
+        self._ct_meta.clear()
+        if ct is None:
+            return
+        ct.stop_loop_probe()
+        if not self._session_summary:
+            ct.result()                 # the timing log only: logs the last partial second of audio sent
+            return
+        if server is None and ct.t0 is None:
+            return                      # no audio and nothing from the server: nothing to say
+        try:
+            lines = (server.get("lines") if isinstance(server, dict) else getattr(server, "lines", None)) if server else None
+            logger.info("ShunyalabsSTTService session summary %s", _format_session_summary(
+                server, client=ct.result(lines=lines), session_id=session_id or None))
+        except Exception as exc:  # noqa: BLE001 - a summary must never break teardown
+            logger.debug("ShunyalabsSTTService: could not format the session summary: %s", exc)
 
     # ------------------------------------------------------------------
     # Turn control
@@ -946,15 +1292,21 @@ class ShunyalabsSTTService(STTService):
         No-op when the connection is not open.
         """
         conn = self._conn
+        reason, self._next_commit_reason = self._next_commit_reason or "called", None
         if conn is None or conn.is_closed:
+            self._ev("commit skipped", reason=reason, why="not connected")
             return
         try:
             await conn.commit()
+            self._ev("commit sent", reason=reason)
         except Exception as exc:  # noqa: BLE001 - never break the audio path
             logger.warning("ShunyalabsSTTService commit failed: %s", exc)
+            self._ev("commit failed", reason=reason, error=type(exc).__name__)
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
+        if self._log_events:
+            self._ev_frame(frame, direction)
         if self._turn_analyzer is not None:
             await self._track_turn_end(frame)
             return
@@ -965,7 +1317,7 @@ class ShunyalabsSTTService(STTService):
             self._awaiting_commit_final = False
         elif isinstance(frame, VADUserStoppedSpeakingFrame):
             await self._cancel_pending_commit()
-            self._start_commit_task(self._delayed_commit())
+            self._start_commit_task(self._delayed_commit(getattr(frame, "stop_secs", None)))
 
     def _start_commit_task(self, coro) -> None:
         make = getattr(self, "create_task", None)
@@ -1013,9 +1365,19 @@ class ShunyalabsSTTService(STTService):
         else:
             task.cancel()
 
-    async def _delayed_commit(self) -> None:
-        if self._commit_delay_s:
-            await asyncio.sleep(self._commit_delay_s)
+    async def _delayed_commit(self, stop_secs: Optional[float] = None) -> None:
+        delay = self._commit_delay_s
+        if delay is None:
+            # vad=False: end the line after the silence the server's own line ending waits, of
+            # which the VAD has already counted its stop_secs (0.2 s on pipecat 1.x). A pipecat
+            # whose frame does not say waits the whole of it after the stop, never less.
+            try:
+                counted = max(0.0, float(stop_secs or 0.0))
+            except (TypeError, ValueError):
+                counted = 0.0
+            delay = max(0.0, self._line_silence_s - counted)
+        if delay:
+            await asyncio.sleep(delay)
         await self._commit_on_vad()
 
     async def _commit_on_vad(self) -> None:
@@ -1038,6 +1400,7 @@ class ShunyalabsSTTService(STTService):
         if hasattr(self, "request_finalize"):
             self.request_finalize()
         self._awaiting_commit_final = True
+        self._next_commit_reason = "turn model" if self._turn_analyzer is not None else "vad stop"
         await self.commit()
 
     async def _push_transcription(self, frame: TranscriptionFrame, refined: bool,
@@ -1061,7 +1424,10 @@ class ShunyalabsSTTService(STTService):
             self._awaiting_commit_final = False
             if hasattr(self, "confirm_finalize"):
                 self.confirm_finalize()
+        meta = self._ct_meta.pop(id(frame), None) if (self._ct_meta and not refined) else None
         await self.push_frame(frame)
+        if meta is not None and self._ct is not None:
+            self._ct.final_handed_on(meta[1], meta[0])
 
     # ------------------------------------------------------------------
     # Audio ingestion
@@ -1090,6 +1456,8 @@ class ShunyalabsSTTService(STTService):
         if self._ended:
             yield  # the call has ended: no new connection for audio still arriving
             return
+        if self._ct is not None:
+            self._ct.audio_in(len(audio))
         if not self._conn or self._conn.is_closed:
             async with self._reconnect_lock:
                 if not self._conn or self._conn.is_closed:
@@ -1097,6 +1465,7 @@ class ShunyalabsSTTService(STTService):
                         await self._connect()
                     except Exception as exc:
                         logger.error("ShunyalabsSTTService reconnect failed: %s", exc)
+                        self._ev("reconnect failed", error=type(exc).__name__)
                         yield
                         return
 
@@ -1106,9 +1475,24 @@ class ShunyalabsSTTService(STTService):
             del self._audio_buffer[:self._min_send_bytes]
             try:
                 await self._conn.send_audio(chunk)
-            except Exception:
-                logger.warning("ShunyalabsSTTService send failed; reconnecting")
+            except Exception as exc:
+                logger.warning("ShunyalabsSTTService send failed (%s); reconnecting", type(exc).__name__)
+                self._ev("send failed, reconnecting", error=type(exc).__name__, bytes=len(chunk))
+                failed = self._conn
                 async with self._reconnect_lock:
-                    await self._connect()
+                    if self._conn is failed:
+                        # Close the broken socket, then open a new one. A reconnect that fails
+                        # keeps this chunk at the front of the buffer for the next attempt.
+                        self._retire_conn(failed)
+                        try:
+                            await self._connect()
+                        except Exception as exc2:  # noqa: BLE001
+                            logger.error("ShunyalabsSTTService reconnect failed: %s", exc2)
+                            self._ev("reconnect failed", error=type(exc2).__name__)
+                            self._audio_buffer[:0] = chunk
+                            yield
+                            return
                 await self._conn.send_audio(chunk)
+            if self._ct is not None:
+                self._ct.audio_sent(len(chunk))
         yield  # async generator — no frames yielded synchronously

@@ -60,6 +60,9 @@ session = AgentSession(
 | `endpoint_silence_ms` | `int` | `None` | Silence before the service ends a segment. `None` takes the server default, 700 ms. |
 | `codeswitch` | `bool` | `None` | With `"hinglish"` (or `"hi"`/`"en"`), the language is picked per final: Hindi in Devanagari, English in Latin script. |
 | `boost_phrases` | `list[str]` | `None` | Up to 10 names or terms your callers are likely to say (people, brands, exam or product names), for example `["NEET", "JEE", "Aakash Digital"]`. The recognizer favours them on streams. Extra terms past 10 are dropped. Leave unset for no change. |
+| `session_summary` | `bool` | `True` | At the end of each stream, log one summary: per line, where it ends in the call, when its audio reached the server, how far behind the clock the audio was, and the STT time, plus totals. It also checks this machine: whether audio reached the plugin on time, whether the plugin sent it on time, and how fast each final was handed on. Numbers only, never text. Needs `shunyalabsai` 1.1.2 or later. |
+| `log_timing` | `bool` | `True` | Log the whole call as it runs, each line with this machine's clock time to the millisecond: connecting, every message from the server (partials, finals, utterance ends, errors), every commit and end sent, once a second the audio sent (how far behind the clock, the largest gap between packets), event loop stalls, reconnects and the disconnect. With `session_summary`, the end-of-call table also shows per line when the plugin sent the end of that speech, when the final came back, and the round trip. Numbers and lengths only, never transcript text. |
+| `vad` | `bool` | `None` | Pass `False` to turn our server's line ending off. A line then ends when your agent flushes the stream (`flush()`, sent as a commit) or at the server's length cap, so use it only when your agent flushes at the end of each utterance. Leave unset to keep the server's line ending. |
 
 ### Capabilities
 

@@ -226,10 +226,14 @@ class StreamingConfig(BaseModel):
     #: this cuts GPU cost per stream at the price of coarser partials.
     decode_every_ms: Optional[int] = None
 
-    #: Endpointing detector. ``"silero"`` opts into model-based VAD, which is
-    #: worth it on noisy telephony audio where plain energy thresholding can fail
-    #: to register silence at all -- and then never endpoints naturally.
-    vad: Optional[str] = None
+    #: Server line ending. Leave unset to use the server's own voice detection,
+    #: which ends a line after ``endpoint_silence_ms`` of silence.
+    #: ``False`` turns the server's line ending off: the server no longer ends a
+    #: line on silence, so the client ends each line with
+    #: :meth:`ASRStreamingConnection.commit` when its own voice detector says the
+    #: speaker stopped. A line that is never committed is cut only at the length
+    #: cap. Leave unset (or ``True``) to keep the server's line ending.
+    vad: Optional[Union[bool, str]] = None
 
     #: Opt into code-switch refinement: a ``final`` is followed by a
     #: ``final_refined`` carrying the same segment re-rendered in correct scripts.
@@ -245,6 +249,13 @@ class StreamingConfig(BaseModel):
     #: a list or one ``"A||B"`` string. Sent as the server's ``boost_phrases`` field. Leave it
     #: unset when there is no such list: nothing is sent and the stream is unchanged.
     boost_phrases: Optional[str] = None
+
+    #: Ask for an end-of-session summary. When the stream ends with :meth:`end`, the server
+    #: sends one ``session_summary`` message before it closes: per line, where it ends in the
+    #: call, when its audio reached the server, how far behind the clock the audio was, and the
+    #: STT time; plus totals. Subscribe to :attr:`StreamingMessageType.SESSION_SUMMARY`. Numbers
+    #: only, never text. Servers that do not support it ignore the field.
+    session_summary: Optional[bool] = None
 
     @field_validator("boost_phrases", mode="before")
     @classmethod
@@ -276,6 +287,9 @@ class StreamingMessageType(str, Enum):
     # does not distinguish the two cases. No `utterance_end` arrives for a forced
     # cut, so a caller who never pauses can starve it -- handle that explicitly.
     UTTERANCE_END = "utterance_end"
+    # Sent once, after the last final and before the socket closes, when the config asked for
+    # it (``session_summary=True``). See :class:`StreamingSessionSummary`.
+    SESSION_SUMMARY = "session_summary"
     ERROR = "error"
     # Older gateway only -- /v1/realtime never sends these. Kept so existing subscriptions
     # keep importing, but a handler registered on them will never fire.
@@ -398,6 +412,31 @@ class StreamingDone(BaseModel):
     connection_duration_sec: Optional[float] = None
 
 
+class StreamingSessionSummary(BaseModel):
+    """End-of-session summary (``session_summary=True`` in the config). Numbers only.
+
+    ``lines`` has one entry per final the client got: ``seg``, ``time_in_call_s`` (where the
+    line ends, in seconds of audio), ``reached_at`` (UTC time that audio reached the server),
+    ``late_by_s`` (how far behind the clock the audio was by then), ``stt_ms`` (end of speech
+    to final sent) and ``lang``. Use :func:`shunyalabs.asr.format_session_summary` for a
+    readable table.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    type: str = StreamingMessageType.SESSION_SUMMARY
+    session_id: Optional[str] = None
+    first_audio_at: Optional[str] = None
+    audio_received_s: Optional[float] = None
+    clock_s: Optional[float] = None
+    audio_behind_clock_s: Optional[float] = None
+    largest_packet_gap_ms: Optional[float] = None
+    lines_sent: Optional[int] = None
+    stt_ms: Optional[Dict[str, Any]] = None
+    lines: List[Dict[str, Any]] = Field(default_factory=list)
+    lines_dropped: Optional[int] = None
+
+
 class StreamingError(BaseModel):
     """Error message received from the streaming server."""
 
@@ -421,6 +460,7 @@ _STREAMING_MESSAGE_MAP: Dict[str, type[BaseModel]] = {
     StreamingMessageType.FINAL_REFINED: StreamingFinal,
     StreamingMessageType.UTTERANCE_END: StreamingUtteranceEnd,
     StreamingMessageType.DONE: StreamingDone,
+    StreamingMessageType.SESSION_SUMMARY: StreamingSessionSummary,
     StreamingMessageType.ERROR: StreamingError,
 }
 
