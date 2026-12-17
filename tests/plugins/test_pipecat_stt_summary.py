@@ -118,8 +118,8 @@ def _timing(caplog):
 
 
 @pytest.mark.skipif(not stt_mod._HAS_SUMMARY, reason="needs shunyalabsai 1.1.2 or later")
-def test_timing_log_on_by_default(caplog):
-    init, text = _run(caplog)
+def test_timing_log_on_when_asked(caplog):
+    init, text = _run(caplog, log_timing=True)
     tl = _timing(caplog)
     assert len(tl) == 1 and "session=abc123def456" in tl[0]
     assert "audio sent" in tl[0] and "1 packet, 0.10 s of audio" in tl[0]
@@ -127,14 +127,14 @@ def test_timing_log_on_by_default(caplog):
 
 
 @pytest.mark.skipif(not stt_mod._HAS_SUMMARY, reason="needs shunyalabsai 1.1.2 or later")
-def test_timing_log_off_keeps_the_summary(caplog):
-    init, text = _run(caplog, log_timing=False)
+def test_timing_log_off_by_default_keeps_the_summary(caplog):
+    init, text = _run(caplog)
     assert _timing(caplog) == [] and text.count("ShunyalabsSTTService session summary") == 1
 
 
 @pytest.mark.skipif(not stt_mod._HAS_SUMMARY, reason="needs shunyalabsai 1.1.2 or later")
 def test_timing_log_without_the_summary(caplog):
-    init, text = _run(caplog, session_summary=False)
+    init, text = _run(caplog, session_summary=False, log_timing=True)
     assert "session_summary" not in init and text == ""
     assert len(_timing(caplog)) == 1
 
@@ -143,8 +143,8 @@ def _events(caplog):
     return [r.getMessage() for r in caplog.records if r.getMessage().startswith("ShunyalabsSTTService event")]
 
 
-def test_event_log_on_by_default(caplog):
-    init, text = _run(caplog)
+def test_event_log_on_when_asked(caplog):
+    init, text = _run(caplog, log_timing=True)
     ev = _events(caplog)
     names = [e.split(" ", 4)[4] for e in ev]
     assert any(n.startswith("connecting") for n in names)
@@ -156,6 +156,6 @@ def test_event_log_on_by_default(caplog):
     assert "log_timing" not in init
 
 
-def test_event_log_off(caplog):
-    _run(caplog, log_timing=False)
+def test_event_log_off_by_default(caplog):
+    _run(caplog)
     assert _events(caplog) == []

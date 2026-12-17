@@ -124,7 +124,7 @@ class TestVadOff:
 async def test_events_show_the_vad_stop_the_commit_and_the_final(monkeypatch, caplog):
     import logging
     conn = _FakeConn(answer="book a ticket to Delhi")
-    svc = _service(monkeypatch, conn, vad=False)
+    svc = _service(monkeypatch, conn, vad=False, log_timing=True)
     with caplog.at_level(logging.INFO, logger="pipecat_shunyalabs.stt"):
         await _run(svc, _turn(after_stop=0.9, silence_frames=0))
     ev = [r.getMessage() for r in caplog.records if r.getMessage().startswith("ShunyalabsSTTService event")]

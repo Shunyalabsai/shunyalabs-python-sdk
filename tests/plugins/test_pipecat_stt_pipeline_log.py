@@ -99,7 +99,7 @@ def _one(lines, needle):
 async def test_the_whole_turn_is_logged_with_times_and_no_words(monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger="pipecat_shunyalabs.stt")
     conn = _UtteranceEndConn(answer=SAID)
-    svc = _service(monkeypatch, conn, vad=False)
+    svc = _service(monkeypatch, conn, vad=False, log_timing=True)
     await _run(svc, _turn(after_stop=1.5))
     ev = _events(caplog)
 
@@ -132,10 +132,10 @@ async def test_the_whole_turn_is_logged_with_times_and_no_words(monkeypatch, cap
 
 
 @pytest.mark.asyncio
-async def test_log_timing_off_adds_no_observer(monkeypatch, caplog):
+async def test_log_timing_off_by_default_adds_no_observer(monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger="pipecat_shunyalabs.stt")
     conn = _FakeConn(answer=SAID)
-    svc = _service(monkeypatch, conn, vad=False, log_timing=False)
+    svc = _service(monkeypatch, conn, vad=False)
     await _run(svc, _turn(after_stop=1.5))
     assert svc._pipeline_log is None
     assert not _events(caplog)
@@ -158,7 +158,7 @@ async def test_partials_after_the_vad_stop_are_counted(monkeypatch, caplog):
     # between; the final line and the turn line say how many, so the wait is not read as STT delay.
     caplog.set_level(logging.INFO, logger="pipecat_shunyalabs.stt")
     conn = _StillTalkingConn(answer=SAID)
-    svc = _service(monkeypatch, conn, vad=False)
+    svc = _service(monkeypatch, conn, vad=False, log_timing=True)
     await _run(svc, _turn(after_stop=1.5))
     ev = _events(caplog)
     final = _one(ev, " server final ")
@@ -172,7 +172,7 @@ async def test_partials_after_the_vad_stop_are_counted(monkeypatch, caplog):
 async def test_no_partials_after_the_stop_adds_no_field(monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger="pipecat_shunyalabs.stt")
     conn = _UtteranceEndConn(answer=SAID)
-    svc = _service(monkeypatch, conn, vad=False)
+    svc = _service(monkeypatch, conn, vad=False, log_timing=True)
     await _run(svc, _turn(after_stop=1.5))
     ev = _events(caplog)
     assert "partials_after_vad_stop" not in _one(ev, " server final ")

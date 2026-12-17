@@ -2,6 +2,14 @@
 
 All notable changes to the Shunyalabs Python SDK and plugins are documented here.
 
+## [pipecat-shunyalabsai 1.1.15, livekit-plugins-shunyalabsai 1.1.9] - 2026-12-17
+
+### Changed
+
+- **The live call log is now off by default** (`log_timing=False`). The end-of-session summary stays on by default,
+  so each call still logs one summary at the end. Pass `log_timing=True` to get the detailed log back while you
+  debug a call. Nothing else changes: transcripts, timing and the settings sent to the server are the same.
+
 ## [shunyalabsai 1.1.2, pipecat-shunyalabsai 1.1.14, livekit-plugins-shunyalabsai 1.1.8] - 2026-12-16
 
 ### Added

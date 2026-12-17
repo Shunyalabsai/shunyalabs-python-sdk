@@ -45,13 +45,13 @@ def _timing_lines(caplog, **kw):
 
 
 @pytest.mark.skipif(not lk_stt._HAS_SUMMARY, reason="needs shunyalabsai 1.1.2 or later")
-def test_timing_log_on_by_default(caplog):
-    tl = _timing_lines(caplog)
+def test_timing_log_on_when_asked(caplog):
+    tl = _timing_lines(caplog, log_timing=True)
     assert tl and any("audio sent" in t for t in tl)
 
 
-def test_timing_log_off_logs_none(caplog):
-    assert _timing_lines(caplog, log_timing=False) == []
+def test_timing_log_off_by_default(caplog):
+    assert _timing_lines(caplog) == []
 
 
 def _event_lines(caplog, **kw):
@@ -60,11 +60,11 @@ def _event_lines(caplog, **kw):
     return [r.getMessage() for r in caplog.records if r.getMessage().startswith("shunyalabs STT event")]
 
 
-def test_event_log_on_by_default(caplog):
-    ev = _event_lines(caplog)
+def test_event_log_on_when_asked(caplog):
+    ev = _event_lines(caplog, log_timing=True)
     assert any(" connected open_ms=" in e for e in ev) and any(" disconnected " in e for e in ev)
     assert any(" server final " in e for e in ev)
 
 
-def test_event_log_off(caplog):
-    assert _event_lines(caplog, log_timing=False) == []
+def test_event_log_off_by_default(caplog):
+    assert _event_lines(caplog) == []

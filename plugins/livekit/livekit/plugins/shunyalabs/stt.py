@@ -162,7 +162,8 @@ class STT(stt.STT):
             and this machine's side: whether audio reached the plugin on time, whether the plugin
             sent it on time, and the event loop delay. Numbers only, never text. Needs
             ``shunyalabsai`` 1.1.2 or later; with an older core nothing is asked for.
-        log_timing: Log timings as the stream runs (default ``True``): once a second, the audio the plugin
+        log_timing: Off by default; the end-of-session summary does not need it. Pass ``True`` to log
+            timings as the stream runs: once a second, the audio the plugin
             sent in that second; once per final, when it came back and how fast it was handed on. With
             the summary on, its table also shows per line when the plugin sent the end of that speech,
             when the final came back, and the round trip. INFO level; numbers only, never text.
@@ -182,7 +183,7 @@ class STT(stt.STT):
         model: Optional[str] = None,
         boost_phrases: Optional[Union[Sequence[str], str]] = None,
         session_summary: bool = True,
-        log_timing: bool = True,
+        log_timing: bool = False,
     ) -> None:
         super().__init__(
             capabilities=STTCapabilities(

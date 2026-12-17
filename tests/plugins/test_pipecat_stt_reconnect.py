@@ -51,7 +51,7 @@ def _service(monkeypatch, plan):
     _SeqStreaming.plan = list(plan)
     _SeqStreaming.dispatch_at_reconnect = []
     monkeypatch.setattr(stt_mod, "AsyncStreamingASR", _SeqStreaming)
-    svc = ShunyalabsSTTService(api_key="test-key", language="en")
+    svc = ShunyalabsSTTService(api_key="test-key", language="en", log_timing=True)
     svc._auth = _FakeAuth()
     _SeqStreaming.svc = svc
     return svc

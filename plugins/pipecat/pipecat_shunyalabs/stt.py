@@ -387,8 +387,8 @@ class ShunyalabsSTTService(STTService):
             plus totals, and this machine's side: whether audio reached the plugin on time, whether
             the plugin sent it on time, and the event loop delay. Numbers only, never text. Needs
             ``shunyalabsai`` 1.1.2 or later; with an older core nothing is asked for.
-        log_timing: Log the whole call as it runs (default ``True``), so it can be debugged from the
-            bot's own logs. Each line carries this machine's clock time to the millisecond:
+        log_timing: Off by default. Pass ``True`` to log the whole call as it runs, so it can be debugged from
+            the bot's own logs. The end-of-session summary does not need it. Each line carries this machine's clock time to the millisecond:
             connecting (time to open, the session id, the settings the server applied); every message
             from the server (partials, finals with language, confidence, audio length and whether they
             end the utterance, utterance ends, refined finals, errors); every commit and end the plugin
@@ -465,7 +465,7 @@ class ShunyalabsSTTService(STTService):
         model: Optional[str] = None,
         boost_phrases: Optional[Union[Sequence[str], str]] = None,
         session_summary: bool = True,
-        log_timing: bool = True,
+        log_timing: bool = False,
         emit_turn_frames: bool = False,
         commit_on_vad_stop: bool = False,
         commit_delay_s: Optional[float] = None,
