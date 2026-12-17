@@ -48,6 +48,7 @@ from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
     InterruptionFrame,
+    LLMFullResponseStartFrame,
     StartFrame,
     TTSAudioRawFrame,
     TTSStartedFrame,
@@ -287,6 +288,8 @@ class ShunyalabsTTSService(TTSService):
             endpoint comes from ``url`` (see above).
     """
 
+    # The caller interrupted and no new reply has started yet; a class default, as below.
+    _interrupted = False
     # Bumped on barge-in and close; a class default so it exists however the instance was made.
     _pace_epoch: int = 0
 
@@ -501,6 +504,14 @@ class ShunyalabsTTSService(TTSService):
     # on CancelFrame and at teardown (cleanup), which pipecat runs even when a CancelFrame never
     # reached this service.
     async def process_frame(self, frame: Frame, direction: FrameDirection):
+        if isinstance(frame, LLMFullResponseStartFrame) and self._interrupted:
+            # A bot can pass on a few more words of the reply the caller has just stopped. They arrive after
+            # the interruption has cleared the aggregator, and were spoken in front of the next reply
+            # ("ठीक है, आपकायह प्लान..."). A new reply starts here, so whatever is still held is old.
+            self._interrupted = False
+            aggregator = getattr(self, "_text_aggregator", None)
+            if aggregator is not None:
+                await aggregator.handle_interruption()
         try:
             await super().process_frame(frame, direction)
         finally:
@@ -568,6 +579,7 @@ class ShunyalabsTTSService(TTSService):
         transport lock, since two concurrent readers on one socket would be worse
         than a reconnect.
         """
+        self._interrupted = True
         await super()._handle_interruption(frame, direction)
         await self.discard_current_turn()
 

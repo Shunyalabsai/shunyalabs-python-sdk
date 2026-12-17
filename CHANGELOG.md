@@ -2,6 +2,14 @@
 
 All notable changes to the Shunyalabs Python SDK and plugins are documented here.
 
+## [Unreleased]
+
+### Fixed
+
+- **Pipecat TTS: words of a stopped reply are no longer spoken with the next one.** When the caller interrupts and
+  the bot still passes on a few words of the old reply, those words waited in the plugin and were spoken in front of
+  the next reply. They are now dropped when the next reply starts. Nothing changes without an interruption.
+
 ## [pipecat-shunyalabsai 1.1.15, livekit-plugins-shunyalabsai 1.1.9] - 2026-12-17
 
 ### Changed
