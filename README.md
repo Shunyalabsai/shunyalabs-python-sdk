@@ -69,7 +69,7 @@ async def main():
         chunks = []
         async for audio in await client.tts.stream(
             "Hello, world!",
-            config=TTSConfig(model="zero-indic", voice="Varun"),
+            config=TTSConfig(model="zero-indic", voice="Varun", language="en"),
         ):
             chunks.append(audio)
         print(f"{len(chunks)} chunks, {sum(len(c) for c in chunks)} bytes")
@@ -196,7 +196,7 @@ Configuration for synthesis requests. Passed as `config=` to `synthesize()` and 
 
 ```python
 # Currently available: "zero-indic"
-config = TTSConfig(model="zero-indic", voice="Rajesh")
+config = TTSConfig(model="zero-indic", voice="Rajesh", language="en")
 result = await client.tts.synthesize("Hello!", config=config)
 # Output: 48000 bytes saved to output.mp3
 ```
@@ -205,13 +205,13 @@ result = await client.tts.synthesize("Hello!", config=config)
 
 ```python
 # Male English speaker
-config = TTSConfig(model="zero-indic", voice="Varun")
+config = TTSConfig(model="zero-indic", voice="Varun", language="en")
 
 # Female Hindi speaker
-config = TTSConfig(model="zero-indic", voice="Sunita")
+config = TTSConfig(model="zero-indic", voice="Sunita", language="en")
 
 # Any speaker can speak any language — voice only controls vocal characteristics
-config = TTSConfig(model="zero-indic", voice="Murugan")  # Tamil-native male speaking English
+config = TTSConfig(model="zero-indic", voice="Murugan", language="en")  # Tamil-native male speaking English
 result = await client.tts.synthesize("Good morning, how are you?", config=config)
 ```
 
@@ -221,28 +221,28 @@ Values: `"pcm"`, `"wav"`, `"mp3"`, `"ogg_opus"`, `"flac"`, `"mulaw"`, `"alaw"`
 
 ```python
 # MP3 — compressed, good for storage
-config = TTSConfig(model="zero-indic", voice="Varun", response_format="mp3")
+config = TTSConfig(model="zero-indic", voice="Varun", language="en", response_format="mp3")
 result = await client.tts.synthesize("Hello!", config=config)
 result.save("output.mp3")
 # Output: 12480 bytes (compressed)
 
 # WAV — uncompressed, good for processing
-config = TTSConfig(model="zero-indic", voice="Varun", response_format="wav")
+config = TTSConfig(model="zero-indic", voice="Varun", language="en", response_format="wav")
 result = await client.tts.synthesize("Hello!", config=config)
 result.save("output.wav")
 # Output: 96044 bytes (uncompressed with header)
 
 # PCM — raw samples, for real-time pipelines
-config = TTSConfig(model="zero-indic", voice="Varun", response_format="pcm")
+config = TTSConfig(model="zero-indic", voice="Varun", language="en", response_format="pcm")
 result = await client.tts.synthesize("Hello!", config=config)
 # Output: 96000 bytes (raw 16-bit samples)
 
 # OGG Opus — compressed, good for web streaming
-config = TTSConfig(model="zero-indic", voice="Varun", response_format="ogg_opus")
+config = TTSConfig(model="zero-indic", voice="Varun", language="en", response_format="ogg_opus")
 
 # mu-law / A-law — for telephony systems
-config = TTSConfig(model="zero-indic", voice="Varun", response_format="mulaw")
-config = TTSConfig(model="zero-indic", voice="Varun", response_format="alaw")
+config = TTSConfig(model="zero-indic", voice="Varun", language="en", response_format="mulaw")
+config = TTSConfig(model="zero-indic", voice="Varun", language="en", response_format="alaw")
 ```
 
 **`speed` — Speaking speed multiplier**
@@ -251,32 +251,32 @@ Range: `0.25` (very slow) to `4.0` (very fast). Default: `1.0`.
 
 ```python
 # Slow — good for language learning
-config = TTSConfig(model="zero-indic", voice="Nisha", speed=0.75)
+config = TTSConfig(model="zero-indic", voice="Nisha", language="en", speed=0.75)
 result = await client.tts.synthesize("Take your time to understand this.", config=config)
 # Output: longer audio, ~33% slower than normal
 
 # Normal speed (default)
-config = TTSConfig(model="zero-indic", voice="Nisha", speed=1.0)
+config = TTSConfig(model="zero-indic", voice="Nisha", language="en", speed=1.0)
 
 # Fast — good for notifications or summaries
-config = TTSConfig(model="zero-indic", voice="Nisha", speed=1.5)
+config = TTSConfig(model="zero-indic", voice="Nisha", language="en", speed=1.5)
 result = await client.tts.synthesize("Quick update: your order has shipped.", config=config)
 # Output: shorter audio, ~50% faster than normal
 
 # Very fast
-config = TTSConfig(model="zero-indic", voice="Nisha", speed=2.0)
+config = TTSConfig(model="zero-indic", voice="Nisha", language="en", speed=2.0)
 ```
 
 **`trim_silence` — Remove silence padding**
 
 ```python
 # Without trim (default) — audio may have leading/trailing silence
-config = TTSConfig(model="zero-indic", voice="Rajesh", trim_silence=False)
+config = TTSConfig(model="zero-indic", voice="Rajesh", language="en", trim_silence=False)
 result = await client.tts.synthesize("Hello.", config=config)
 # Output: 64000 bytes (includes silence padding)
 
 # With trim — tighter audio, no dead air
-config = TTSConfig(model="zero-indic", voice="Rajesh", trim_silence=True)
+config = TTSConfig(model="zero-indic", voice="Rajesh", language="en", trim_silence=True)
 result = await client.tts.synthesize("Hello.", config=config)
 # Output: 48000 bytes (silence stripped)
 ```
@@ -290,6 +290,7 @@ import base64
 config = TTSConfig(
     model="zero-indic",
     voice="Nisha",
+    language="en",
     background_audio="cafe-ambience",
     background_volume=0.15,  # 15% volume relative to speech
 )
@@ -302,6 +303,7 @@ with open("background.mp3", "rb") as f:
 config = TTSConfig(
     model="zero-indic",
     voice="Nisha",
+    language="en",
     background_audio=bg_b64,
     background_volume=0.1,  # 10% volume (subtle background)
 )
@@ -363,23 +365,23 @@ Control the emotional tone by passing a style tag before the text (e.g. `"<Happy
 
 ```python
 # Happy greeting
-config = TTSConfig(model="zero-indic", voice="Rajesh")
+config = TTSConfig(model="zero-indic", voice="Rajesh", language="en")
 result = await client.tts.synthesize("<Happy> Welcome aboard! We're thrilled to have you.", config=config)
 
 # News anchor reading
-config = TTSConfig(model="zero-indic", voice="Nisha")
+config = TTSConfig(model="zero-indic", voice="Nisha", language="en")
 result = await client.tts.synthesize("<News> Breaking news: the markets rallied today.", config=config)
 
 # Storytelling
-config = TTSConfig(model="zero-indic", voice="Krishnan")
+config = TTSConfig(model="zero-indic", voice="Krishnan", language="en")
 result = await client.tts.synthesize("<Narrative> Once upon a time, in a land far away...", config=config)
 
 # Conversational chatbot
-config = TTSConfig(model="zero-indic", voice="Simran")
+config = TTSConfig(model="zero-indic", voice="Simran", language="en")
 result = await client.tts.synthesize("<Conversational> Hey! How's it going?", config=config)
 
 # Neutral (default — no tag needed)
-config = TTSConfig(model="zero-indic", voice="Varun")
+config = TTSConfig(model="zero-indic", voice="Varun", language="en")
 result = await client.tts.synthesize("Your account balance is five thousand rupees.", config=config)
 ```
 
