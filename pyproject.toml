@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "shunyalabsai"
-version = "1.1.2"
+version = "1.1.3"
 description = "Shunyalabs Python SDK — ASR, TTS, and Conversational AI"
 readme = "README.md"
 authors = [{ name = "Shunyalabs", email = "support@shunyalabs.ai" }]
@@ -33,7 +33,7 @@ ASR = ["aiohttp>=3.8", "httpx>=0.27", "aiofiles>=22.0", "websockets>=10.0"]
 TTS = ["aiohttp>=3.8", "httpx>=0.27", "websockets>=10.0"]
 flow = ["websockets>=10.0"]
 all = ["aiohttp>=3.8", "httpx>=0.27", "aiofiles>=22.0", "websockets>=10.0"]
-extras = ["sounddevice>=0.4"]
+extras = ["sounddevice>=0.4", "numpy>=1.21"]
 dev = [
     "aiohttp>=3.8",
     "httpx>=0.27",
@@ -43,6 +43,7 @@ dev = [
     "ruff",
     "mypy",
     "types-aiofiles",
+    "numpy>=1.21",
     "pre-commit",
     "pytest",
     "pytest-asyncio",

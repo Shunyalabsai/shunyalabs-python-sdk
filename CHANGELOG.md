@@ -10,6 +10,21 @@ All notable changes to the Shunyalabs Python SDK and plugins are documented here
   the bot still passes on a few words of the old reply, those words waited in the plugin and were spoken in front of
   the next reply. They are now dropped when the next reply starts. Nothing changes without an interruption.
 
+## [shunyalabsai 1.1.3] - 2026-12-30
+
+### Fixed
+
+- **`TTSResult.sample_rate` is now the audio's real sample rate.** It always said 16000, while the audio is 24000 Hz
+  (8000 Hz for `mulaw` and `alaw`), so audio played at that rate sounded slow and deep. The rate is now read from the
+  audio itself. If your code replaced the wrong value with 24000 by hand, it keeps working.
+- **`TTSResult.duration_seconds` is now the audio's real length.** It was always 0.
+- **`play()` plays at the audio's own rate.** Without a `sample_rate` it played everything at 16000 Hz, and it played a
+  WAV file's header as a click. `mulaw` and `alaw` now play correctly. For `mp3`, `ogg_opus` and `flac`, which it
+  cannot decode, it now says so instead of playing noise. A `sample_rate` you pass is still used as given.
+- `stream_to_file()` returns the sample rate of the audio it saved.
+- The `extras` install now includes numpy, which `play()` needs, and the messages about missing packages name
+  `shunyalabsai`, not the old package.
+
 ## [pipecat-shunyalabsai 1.1.15, livekit-plugins-shunyalabsai 1.1.9] - 2026-12-17
 
 ### Changed

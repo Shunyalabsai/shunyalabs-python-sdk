@@ -14,6 +14,8 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, model_validator
 
+from ._audio_info import PCM_SAMPLE_RATE, describe_audio
+
 
 # ---------------------------------------------------------------------------
 # Enums
@@ -177,14 +179,15 @@ class TTSResult(BaseModel):
     Attributes:
         request_id: Unique request identifier.
         audio_data: Raw audio bytes (decoded from base64).
-        sample_rate: Audio sample rate in Hz.
+        sample_rate: Sample rate of ``audio_data`` in Hz: 24000, or 8000 for
+            ``mulaw`` and ``alaw``.
         duration_seconds: Total audio duration in seconds.
         format: Audio format string (e.g. ``"pcm"``).
     """
 
     request_id: str
     audio_data: bytes
-    sample_rate: int = 16000
+    sample_rate: int = PCM_SAMPLE_RATE
     duration_seconds: float
     format: str = "pcm"
     word_timestamps: Optional[list] = Field(default=None)
@@ -212,7 +215,7 @@ class TTSResult(BaseModel):
         audio_bytes: bytes,
         *,
         format: str = "mp3",
-        sample_rate: int = 16000,
+        sample_rate: Optional[int] = None,
     ) -> "TTSResult":
         """Construct a ``TTSResult`` from raw binary audio data.
 
@@ -222,16 +225,18 @@ class TTSResult(BaseModel):
         Args:
             audio_bytes: Raw audio bytes from the gateway response.
             format: Audio format string (e.g. ``"mp3"``, ``"pcm"``).
-            sample_rate: Audio sample rate in Hz.
+            sample_rate: Audio sample rate in Hz. Read from the audio when
+                not given.
 
         Returns:
             A populated ``TTSResult`` instance.
         """
+        info = describe_audio(audio_bytes, format)
         return cls(
             request_id="",
             audio_data=audio_bytes,
-            sample_rate=sample_rate,
-            duration_seconds=0.0,
+            sample_rate=sample_rate or info.sample_rate,
+            duration_seconds=round(info.duration_seconds, 3),
             format=format,
         )
 
@@ -250,13 +255,14 @@ class TTSResult(BaseModel):
         """
         audio_b64: str = data.get("audio_data", "")
         audio_bytes = base64.b64decode(audio_b64) if audio_b64 else b""
+        fmt = data.get("format", "pcm")
 
         return cls(
             request_id=data["request_id"],
             audio_data=audio_bytes,
-            sample_rate=data.get("sample_rate", 16000),
+            sample_rate=data.get("sample_rate") or describe_audio(audio_bytes, fmt).sample_rate,
             duration_seconds=data.get("duration_seconds", 0.0),
-            format=data.get("format", "pcm"),
+            format=fmt,
             word_timestamps=data.get("word_timestamps"),
         )
 

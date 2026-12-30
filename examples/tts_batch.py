@@ -15,16 +15,20 @@ def main():
     # Create a sync client (reads API key from SHUNYALABS_API_KEY env var)
     client = ShunyaClient()
 
-    # Simple synthesis with defaults
-    result = client.tts.synthesize("Hello world! Welcome to Shunyalabs.")
-    result.save("output_hello.pcm")
-    print(f"Saved {len(result.audio_data)} bytes to output_hello.pcm")
+    # Simple synthesis: a language and a voice, everything else by default (WAV)
+    result = client.tts.synthesize(
+        "Hello world! Welcome to Shunyalabs.",
+        config=TTSConfig(language="en", voice="Varun"),
+    )
+    result.save("output_hello.wav")
+    print(f"Saved {len(result.audio_data)} bytes to output_hello.wav")
     print(f"  Duration: {result.duration_seconds:.2f}s")
     print(f"  Sample rate: {result.sample_rate} Hz")
 
     # Synthesis with custom config
     config = TTSConfig(
         language="en",
+        voice="Varun",
         response_format=OutputFormat.WAV,
         speed=1.2,
         word_timestamps=True,
@@ -47,8 +51,10 @@ async def main_async():
     from shunyalabs import AsyncShunyaClient
 
     async with AsyncShunyaClient() as client:
-        result = await client.tts.synthesize("Hello from async!")
-        result.save("output_async.pcm")
+        result = await client.tts.synthesize(
+            "Hello from async!", config=TTSConfig(language="en", voice="Varun")
+        )
+        result.save("output_async.wav")
         print(f"\nAsync: Saved {len(result.audio_data)} bytes")
 
 

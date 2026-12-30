@@ -54,7 +54,7 @@ class AsyncHttpTransport:
             except ImportError:
                 raise ImportError(
                     "aiohttp is required for async HTTP transport. "
-                    "Install with: pip install 'shunyalabs[ASR]' or 'shunyalabs[TTS]'"
+                    "Install with: pip install 'shunyalabsai[ASR]' or 'shunyalabsai[TTS]'"
                 )
             import ssl as _ssl
 
@@ -247,7 +247,7 @@ class SyncHttpTransport:
             except ImportError:
                 raise ImportError(
                     "httpx is required for sync HTTP transport. "
-                    "Install with: pip install 'shunyalabs[ASR]' or 'shunyalabs[TTS]'"
+                    "Install with: pip install 'shunyalabsai[ASR]' or 'shunyalabsai[TTS]'"
                 )
             try:
                 import h2  # noqa: F401

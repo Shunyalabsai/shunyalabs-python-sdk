@@ -71,7 +71,7 @@ class WsTransport:
         if connect is None:
             raise ImportError(
                 "websockets is required for WebSocket transport. "
-                "Install with: pip install 'shunyalabs[ASR]' or 'shunyalabs[TTS]'"
+                "Install with: pip install 'shunyalabsai[ASR]' or 'shunyalabsai[TTS]'"
             )
         self._url = url
         self._auth = auth

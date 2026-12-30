@@ -35,6 +35,7 @@ from shunyalabs._core._logging import get_logger
 from shunyalabs._core._models import WsConnectionConfig
 from shunyalabs._core._ws_transport import WsTransport
 
+from ._audio_info import PCM_SAMPLE_RATE
 from ._models import TTSChunk, TTSCompletion, TTSConfig
 
 logger = get_logger(__name__)
@@ -224,8 +225,10 @@ class AsyncStreamingTTS:
         # Reuse the ported `stream()` (new /v1/realtime handshake) and write the PCM to disk.
         total_bytes = 0
         chunks = 0
+        rate = PCM_SAMPLE_RATE
         with open(dest, "wb") as fh:
-            async for audio in self.stream(text, config=config):
+            async for meta, audio in self.stream(text, config=config, detailed=True):
+                rate = meta.sample_rate or rate
                 fh.write(audio)
                 total_bytes += len(audio)
                 chunks += 1
@@ -233,8 +236,9 @@ class AsyncStreamingTTS:
         return TTSCompletion(
             status="complete",
             total_chunks=chunks,
-            # 24 kHz mono int16 is the realtime PCM format; derive seconds from the byte count.
-            total_duration_seconds=round(total_bytes / (24000 * 2), 3),
+            # Mono int16 PCM at the rate the server named; derive seconds from the byte count.
+            total_duration_seconds=round(total_bytes / (rate * 2), 3),
+            sample_rate=rate,
         )
 
 

@@ -1,10 +1,10 @@
 """Shunyalabs Python SDK — ASR, TTS, and Conversational AI.
 
 Install extras for specific features:
-    pip install shunyalabs[ASR]     # Speech-to-text
-    pip install shunyalabs[TTS]     # Text-to-speech
-    pip install shunyalabs[all]     # Everything
-    pip install shunyalabs[extras]  # Audio playback helpers
+    pip install shunyalabsai[ASR]     # Speech-to-text
+    pip install shunyalabsai[TTS]     # Text-to-speech
+    pip install shunyalabsai[all]     # Everything
+    pip install shunyalabsai[extras]  # Audio playback helpers
 
 Usage:
     from shunyalabs import ShunyaClient, AsyncShunyaClient

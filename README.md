@@ -405,7 +405,8 @@ result = await client.tts.synthesize("Your account balance is five thousand rupe
 result = await client.tts.synthesize("text", config=TTSConfig(...))
 result.save("output.mp3")       # Save to file
 result.audio_data               # Raw bytes
-result.sample_rate               # Sample rate (Hz)
+result.sample_rate               # Sample rate (Hz), read from the audio
+result.duration_seconds          # Length in seconds
 ```
 
 **Streaming (WebSocket)**
@@ -433,8 +434,20 @@ Returned by `synthesize()`.
 | Attribute     | Type    | Description              |
 | ------------- | ------- | ------------------------ |
 | `audio_data`  | `bytes` | Decoded audio bytes.     |
-| `sample_rate` | `int`   | Audio sample rate in Hz. |
+| `sample_rate` | `int`   | Audio sample rate in Hz: 24000, or 8000 for `mulaw` and `alaw`. |
+| `duration_seconds` | `float` | Audio length in seconds. |
 | `format`      | `str`   | Audio format string.     |
+
+To hear the audio on your own speakers (`pip install shunyalabsai[extras]`):
+
+```python
+from shunyalabs.extras import play
+
+result = client.tts.synthesize("text", config=TTSConfig(language="en", voice="Varun"))  # wav by default
+play(result)                     # plays at the audio's own rate
+```
+
+`play()` plays `wav`, `pcm`, `mulaw` and `alaw`. Audio you stream is raw PCM: 24000 Hz, mono, 16-bit.
 
 ---
 
