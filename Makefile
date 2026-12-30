@@ -69,7 +69,7 @@ test-flow:
 	pytest tests/flow/ -v
 
 test-tts:
-	pytest tests/tts/ -v
+	pytest tests/tts/ tests/extras/ -v
 
 # Formatting targets
 format-all: format-rt format-batch format-flow format-tts
